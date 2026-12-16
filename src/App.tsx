@@ -98,6 +98,8 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [publicFacilities, setPublicFacilities] = useState<PublicFacilityOption[]>([]);
+  const [facilitiesLoading, setFacilitiesLoading] = useState(true);
+  const [facilitiesError, setFacilitiesError] = useState<string | null>(null);
   const [loginFacilityId, setLoginFacilityId] = useState('');
 
   const [appData, setAppData] = useState<BootstrapPayload | null>(null);
@@ -133,16 +135,31 @@ export default function App() {
   }, []);
 
   // Fetch public facility list for Login/Registration dropdowns
-  useEffect(() => {
-    fetch('/api/public/facilities')
-      .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data.facilities)) {
-          setPublicFacilities(data.facilities);
-        }
-      })
-      .catch((err) => console.error('Failed to load public facilities:', err));
+  const fetchPublicFacilities = useCallback(async () => {
+    setFacilitiesLoading(true);
+    setFacilitiesError(null);
+    try {
+      const res = await fetch('/api/public/facilities');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to load facility list from database.');
+      }
+      if (Array.isArray(data.facilities)) {
+        setPublicFacilities(data.facilities);
+      }
+    } catch (err) {
+      console.error('Failed to load public facilities:', err);
+      setFacilitiesError(
+        err instanceof Error ? err.message : 'Unable to load facility list from database.'
+      );
+    } finally {
+      setFacilitiesLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void fetchPublicFacilities();
+  }, [fetchPublicFacilities]);
 
   const loginFacilityIdRef = useRef(loginFacilityId);
   loginFacilityIdRef.current = loginFacilityId;
@@ -331,6 +348,21 @@ export default function App() {
     return body.message || 'Password reset notice sent to your Facility Administrator.';
   };
 
+  const formatGoogleAuthError = (err: unknown, fallback: string) => {
+    const msg = err instanceof Error ? err.message : fallback;
+    if (msg.includes('auth/unauthorized-domain')) {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      return `Google Sign-In is not yet authorized for ${host}. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains, or sign in using your Facility & Work Email above.`;
+    }
+    if (msg.includes('auth/popup-blocked')) {
+      return 'Sign-in popup was blocked by your browser. Allow popups for this site or sign in with your Facility & Work Email.';
+    }
+    if (msg.includes('auth/popup-closed-by-user')) {
+      return 'Google Sign-In was cancelled before completing.';
+    }
+    return msg;
+  };
+
   const handleGoogleLogin = async () => {
     setAuthLoading(true);
     setAuthError(null);
@@ -339,9 +371,7 @@ export default function App() {
       setCustomSessionActive(false);
       await signInWithGoogle();
     } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'Google sign-in could not be completed.'
-      );
+      setAuthError(formatGoogleAuthError(err, 'Google sign-in could not be completed.'));
     } finally {
       setAuthLoading(false);
     }
@@ -407,7 +437,7 @@ export default function App() {
       await loadBootstrap();
       triggerToast('Welcome to RUSH! Your facility account is ready.');
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Registration failed');
+      setAuthError(formatGoogleAuthError(err, 'Registration failed'));
     } finally {
       setAuthLoading(false);
     }
@@ -462,6 +492,9 @@ export default function App() {
         <ErrorBoundary>
           <RegisterView
             facilities={publicFacilities}
+            facilitiesLoading={facilitiesLoading}
+            facilitiesError={facilitiesError}
+            onRetryFacilities={fetchPublicFacilities}
             onSubmitCredentialRegistration={handleCredentialRegister}
             onGoogleRegister={handleGoogleRegister}
             onSwitchToLogin={() => {
@@ -478,6 +511,9 @@ export default function App() {
       <ErrorBoundary>
         <LoginView
           facilities={publicFacilities}
+          facilitiesLoading={facilitiesLoading}
+          facilitiesError={facilitiesError}
+          onRetryFacilities={fetchPublicFacilities}
           selectedFacilityId={loginFacilityId}
           onSelectFacilityId={setLoginFacilityId}
           onCredentialLogin={handleCredentialLogin}

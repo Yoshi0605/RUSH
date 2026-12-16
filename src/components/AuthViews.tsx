@@ -13,6 +13,9 @@ import type { PublicFacilityOption } from '../types/rush.ts';
 
 interface LoginViewProps {
   facilities: PublicFacilityOption[];
+  facilitiesLoading?: boolean;
+  facilitiesError?: string | null;
+  onRetryFacilities?: () => void;
   selectedFacilityId: string;
   onSelectFacilityId: (id: string) => void;
   onCredentialLogin: (payload: {
@@ -29,6 +32,9 @@ interface LoginViewProps {
 
 export const LoginView: React.FC<LoginViewProps> = ({
   facilities,
+  facilitiesLoading = false,
+  facilitiesError = null,
+  onRetryFacilities,
   selectedFacilityId,
   onSelectFacilityId,
   onCredentialLogin,
@@ -141,15 +147,48 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     selectedFacilityId ? 'text-slate-900' : 'text-slate-500'
                   } ${fieldErrors.facility ? 'ring-2 ring-[#CC0000]' : ''}`}
                 >
-                  <option value="">Select your Facility</option>
-                  {facilities.map((f) => (
-                    <option key={f.facilityId} value={String(f.facilityId)}>
-                      {f.name} ({f.type})
-                    </option>
-                  ))}
+                  <option value="">
+                    {facilitiesLoading ? 'Loading facilities...' : 'Select your Facility'}
+                  </option>
+                  {facilities.some((f) => f.type === 'PHC') && (
+                    <optgroup label="Primary Care (PHC / RHU)">
+                      {facilities
+                        .filter((f) => f.type === 'PHC')
+                        .map((f) => (
+                          <option key={f.facilityId} value={String(f.facilityId)}>
+                            {f.name}
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
+                  {facilities.some((f) => f.type !== 'PHC') && (
+                    <optgroup label="Specialized / Receiving Hospitals">
+                      {facilities
+                        .filter((f) => f.type !== 'PHC')
+                        .map((f) => (
+                          <option key={f.facilityId} value={String(f.facilityId)}>
+                            {f.name} ({f.level})
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
                 </select>
                 <ChevronDown className="w-4 h-4 text-slate-500 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
               </div>
+              {facilitiesError && (
+                <div className="mt-1.5 px-2 flex items-center justify-between gap-2 text-[11px] font-semibold text-[#B30000]">
+                  <span>{facilitiesError}</span>
+                  {onRetryFacilities && (
+                    <button
+                      type="button"
+                      onClick={onRetryFacilities}
+                      className="underline hover:no-underline shrink-0 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
+              )}
               {fieldErrors.facility && (
                 <p className="text-[11px] font-semibold text-[#B30000] mt-1 px-2">
                   {fieldErrors.facility}
@@ -385,6 +424,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
 interface RegisterViewProps {
   facilities: PublicFacilityOption[];
+  facilitiesLoading?: boolean;
+  facilitiesError?: string | null;
+  onRetryFacilities?: () => void;
   onSubmitCredentialRegistration: (payload: {
     accountType: 'phc' | 'specialized';
     fullName: string;
@@ -413,6 +455,9 @@ interface RegisterViewProps {
 
 export const RegisterView: React.FC<RegisterViewProps> = ({
   facilities,
+  facilitiesLoading = false,
+  facilitiesError = null,
+  onRetryFacilities,
   onSubmitCredentialRegistration,
   onGoogleRegister,
   onSwitchToLogin,
@@ -757,15 +802,48 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         facilityId ? 'text-slate-800' : 'text-slate-500'
                       } ${fieldErrors.facilityId ? 'ring-2 ring-[#CC0000]' : ''}`}
                     >
-                      <option value="">Select your facility *</option>
-                      {facilities.map((f) => (
-                        <option key={f.facilityId} value={String(f.facilityId)}>
-                          {f.name} ({f.level})
-                        </option>
-                      ))}
+                      <option value="">
+                        {facilitiesLoading ? 'Loading facilities...' : 'Select your facility *'}
+                      </option>
+                      {facilities.some((f) => f.type === 'PHC') && (
+                        <optgroup label="Primary Care (PHC / RHU)">
+                          {facilities
+                            .filter((f) => f.type === 'PHC')
+                            .map((f) => (
+                              <option key={f.facilityId} value={String(f.facilityId)}>
+                                {f.name} ({f.level})
+                              </option>
+                            ))}
+                        </optgroup>
+                      )}
+                      {facilities.some((f) => f.type !== 'PHC') && (
+                        <optgroup label="Specialized / Receiving Hospitals">
+                          {facilities
+                            .filter((f) => f.type !== 'PHC')
+                            .map((f) => (
+                              <option key={f.facilityId} value={String(f.facilityId)}>
+                                {f.name} ({f.level})
+                              </option>
+                            ))}
+                        </optgroup>
+                      )}
                     </select>
                     <ChevronDown className="w-4 h-4 text-slate-400 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
                   </div>
+                  {facilitiesError && (
+                    <div className="mt-1.5 px-2 flex items-center justify-between gap-2 text-[11px] font-semibold text-[#B30000]">
+                      <span>{facilitiesError}</span>
+                      {onRetryFacilities && (
+                        <button
+                          type="button"
+                          onClick={onRetryFacilities}
+                          className="underline hover:no-underline shrink-0 cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {fieldErrors.facilityId && (
                     <p className="text-[11px] font-semibold text-[#B30000] mt-1 px-2">
                       {fieldErrors.facilityId}

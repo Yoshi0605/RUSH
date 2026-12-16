@@ -181,7 +181,7 @@ export const PrivacyPolicyModal: React.FC<PrivacyPolicyModalProps> = ({ open, on
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white rounded-2xl sm:rounded-3xl max-w-4xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden text-left">
+      <div className="bg-white rounded-2xl sm:rounded-3xl max-w-4xl w-full h-[min(640px,88vh)] flex flex-col shadow-2xl border border-slate-200 overflow-hidden text-left">
         {/* Formal RUSH Blue Header */}
         <div className="bg-[#1C75B4] text-white px-5 py-4 sm:px-7 sm:py-5 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
