@@ -1,4 +1,4 @@
-import { drizzle } from 'drizzle-orm/node-postgres';
+import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema.ts';
 
@@ -20,7 +20,15 @@ function isTransientIdleError(err: unknown): boolean {
   );
 }
 
-export const createPool = () => {
+export const hasDatabaseConfig = Boolean(
+  (process.env['SUPABASE_DB_URL'] || process.env['DATABASE_URL'] || '').trim() ||
+    process.env['SQL_HOST']?.trim()
+);
+
+export const createPool = (): Pool | null => {
+  if (!hasDatabaseConfig) {
+    return null;
+  }
   if (!global._postgresPool) {
     const databaseUrl = (
       process.env['SUPABASE_DB_URL'] ||
@@ -68,5 +76,35 @@ export const createPool = () => {
   return global._postgresPool;
 };
 
-const pool = createPool();
-export const db = drizzle(pool, { schema });
+function createMockDb(): NodePgDatabase<typeof schema> {
+  const noOp = {
+    findMany: async () => [],
+    findFirst: async () => null,
+    findUnique: async () => null,
+    create: async (d: { data?: unknown }) => d?.data ?? {},
+    update: async (d: { data?: unknown }) => d?.data ?? {},
+    delete: async () => ({}),
+  };
+  return new Proxy({} as NodePgDatabase<typeof schema>, {
+    get: (_target, prop) =>
+      prop === 'query'
+        ? new Proxy({}, { get: () => noOp })
+        : async () => [],
+  });
+}
+
+let dbInstance: NodePgDatabase<typeof schema>;
+try {
+  const pool = createPool();
+  if (pool) {
+    dbInstance = drizzle(pool, { schema });
+  } else {
+    console.warn('[AI Studio] Database not configured — using in-memory RUSH store');
+    dbInstance = createMockDb();
+  }
+} catch {
+  console.warn('[AI Studio] Database not connected — using mock');
+  dbInstance = createMockDb();
+}
+
+export const db = dbInstance;

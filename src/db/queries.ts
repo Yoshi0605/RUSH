@@ -1,5 +1,6 @@
 import { desc, eq, asc, and, sql } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, hasDatabaseConfig } from './index.ts';
+import { memDb, MemoryHttpError } from './memory-store.ts';
 import { hashPassword, signSessionToken, verifyPassword } from '../lib/session.ts';
 import {
   backReferral,
@@ -26,9 +27,64 @@ export class HttpError extends Error {
   }
 }
 
+let useMemoryFallback = !hasDatabaseConfig;
+
+function isDbConnectivityError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const record = error as { code?: string; message?: string; cause?: unknown };
+  const code = record.code || '';
+  if (['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code)) {
+    return true;
+  }
+  const msg = typeof record.message === 'string' ? record.message : '';
+  if (
+    msg.includes('ECONNREFUSED') ||
+    msg.includes('connect E') ||
+    msg.includes('Connection terminated') ||
+    msg.includes('getaddrinfo')
+  ) {
+    return true;
+  }
+  if (record.cause) return isDbConnectivityError(record.cause);
+  return false;
+}
+
+async function withStoreFallback<T>(dbFn: () => Promise<T>, memFn: () => T | Promise<T>): Promise<T> {
+  if (useMemoryFallback) {
+    try {
+      return await memFn();
+    } catch (err) {
+      if (err instanceof MemoryHttpError) {
+        throw new HttpError(err.status, err.message);
+      }
+      throw err;
+    }
+  }
+  try {
+    return await dbFn();
+  } catch (err) {
+    if (isDbConnectivityError(err)) {
+      console.warn('[AI Studio] Database unreachable — falling back to in-memory RUSH store');
+      useMemoryFallback = true;
+      try {
+        return await memFn();
+      } catch (memErr) {
+        if (memErr instanceof MemoryHttpError) {
+          throw new HttpError(memErr.status, memErr.message);
+        }
+        throw memErr;
+      }
+    }
+    throw err;
+  }
+}
+
 function sanitizeDbError(context: string, error: unknown): never {
   if (error instanceof HttpError) {
     throw error;
+  }
+  if (error instanceof MemoryHttpError) {
+    throw new HttpError(error.status, error.message);
   }
   console.error(`[DB Error] ${context}:`, error);
   throw new Error('Database operation failed. Please try again.', { cause: error });
@@ -1027,20 +1083,26 @@ export async function ensureDatabaseSeeded(): Promise<void> {
 }
 
 export async function getPublicFacilities() {
-  try {
-    await ensureDatabaseSeeded();
-    return await db
-      .select({
-        facilityId: facility.facilityId,
-        name: facility.name,
-        type: facility.type,
-        level: facility.level,
-      })
-      .from(facility)
-      .orderBy(asc(facility.name));
-  } catch (error) {
-    sanitizeDbError('getPublicFacilities', error);
-  }
+  return withStoreFallback(
+    async () => {
+      try {
+        await ensureDatabaseSeeded();
+        return await db
+          .select({
+            facilityId: facility.facilityId,
+            name: facility.name,
+            type: facility.type,
+            level: facility.level,
+          })
+          .from(facility)
+          .orderBy(asc(facility.name));
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('getPublicFacilities', error);
+      }
+    },
+    () => memDb.getPublicFacilities()
+  );
 }
 
 export async function syncOrFetchUser(
@@ -1050,8 +1112,10 @@ export async function syncOrFetchUser(
   requestedFacilityId?: number,
   userIdHint?: number
 ) {
-  try {
-    await ensureDatabaseSeeded();
+  return withStoreFallback(
+    async () => {
+      try {
+        await ensureDatabaseSeeded();
 
     if (userIdHint) {
       const byId = await db
@@ -1092,7 +1156,14 @@ export async function syncOrFetchUser(
       }
     }
 
-    // Bootstrap authenticated user automatically on first sign-in so app is immediately usable
+    // Grant Administrator only to the very first Firebase user; subsequent new Google logins require Admin approval
+    const existingClaimed = await db
+      .select({ id: userInfo.userId })
+      .from(userInfo)
+      .where(sql`${userInfo.firebaseUid} IS NOT NULL`)
+      .limit(1);
+    const isFirstFirebaseUser = existingClaimed.length === 0;
+
     const facilities = await db.select().from(facility).orderBy(asc(facility.facilityId));
     const defaultFacility =
       facilities.find((f) => f.facilityId === requestedFacilityId) ||
@@ -1113,13 +1184,16 @@ export async function syncOrFetchUser(
         lastName: lastName.slice(0, 50),
         fullName: fullName.slice(0, 150),
         position: 'Referral Coordinator',
-        prcLicense: 'PRC 0892410',
+        prcLicense: isFirstFirebaseUser ? 'PRC 0892410' : 'Google Verified',
         accountType: defaultFacility.type === 'PHC' ? 'phc' : 'specialized',
-        role: 'Administrator',
-        assignedRoles: ['Facility admin', 'Referral coordinator', 'Clinical staff'],
-        status: 'Active',
+        role: isFirstFirebaseUser ? 'Administrator' : 'User',
+        assignedRoles: isFirstFirebaseUser
+          ? ['Facility admin', 'Referral coordinator', 'Clinical staff']
+          : ['Clinical staff'],
+        status: isFirstFirebaseUser ? 'Active' : 'Pending',
         email: email || `${firebaseUid}@rush.local`,
         phone: '0917-000-0000',
+        idDocumentName: isFirstFirebaseUser ? null : 'Google_SSO_Account',
       })
       .onConflictDoUpdate({
         target: userInfo.firebaseUid,
@@ -1127,10 +1201,24 @@ export async function syncOrFetchUser(
       })
       .returning();
 
+    if (!isFirstFirebaseUser) {
+      await db.insert(notification).values({
+        facilityId: created.facilityId,
+        type: 'user_request',
+        title: 'New staff sign-up request',
+        description: `${created.fullName} (${created.email}) signed in via Google and is awaiting admin approval`,
+        targetTab: 'users',
+      });
+    }
+
     return created;
-  } catch (error) {
-    sanitizeDbError('syncOrFetchUser', error);
-  }
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('syncOrFetchUser', error);
+      }
+    },
+    () => memDb.syncOrFetchUser(firebaseUid, email, displayName, requestedFacilityId, userIdHint)
+  );
 }
 
 function formatEncoderName(identifier: string): { firstName: string; lastName: string; fullName: string } {
@@ -1154,8 +1242,10 @@ export async function authenticateWithCredentials(payload: {
   identifier: string;
   password: string;
 }) {
-  try {
-    await ensureDatabaseSeeded();
+  return withStoreFallback(
+    async () => {
+      try {
+        await ensureDatabaseSeeded();
 
     const [selectedFacility] = await db
       .select()
@@ -1231,7 +1321,7 @@ export async function authenticateWithCredentials(payload: {
         activeUser = updated;
       }
     } else {
-      // Non-existing / dummy encoding data: provision an active encoding account persisted in PostgreSQL
+      // Non-existing / dummy encoding data: provision an active non-admin clinician account
       const { firstName, lastName, fullName } = formatEncoderName(rawId);
       const pwHash = hashPassword(payload.password);
       const [created] = await db
@@ -1244,14 +1334,21 @@ export async function authenticateWithCredentials(payload: {
           position: 'Encoder / Coordinator',
           prcLicense: 'Encoding Session',
           accountType: selectedFacility.type === 'PHC' ? 'phc' : 'specialized',
-          role: 'Administrator',
-          assignedRoles: ['Facility admin', 'Referral coordinator', 'Clinical staff'],
+          role: 'User',
+          assignedRoles: ['Clinical staff', 'Referral coordinator'],
           status: 'Active',
           email: normalizedEmail.slice(0, 100),
           phone: '0917-000-0000',
           passwordHash: pwHash,
         })
         .returning();
+      await db.insert(notification).values({
+        facilityId: selectedFacility.facilityId,
+        type: 'user_request',
+        title: 'New staff account created',
+        description: `${created.fullName} started an active clinician session at ${selectedFacility.name}`,
+        targetTab: 'users',
+      });
       activeUser = created;
     }
 
@@ -1265,9 +1362,13 @@ export async function authenticateWithCredentials(payload: {
 
     const { passwordHash: _omit, ...safeUser } = activeUser;
     return { token, user: safeUser };
-  } catch (error) {
-    sanitizeDbError('authenticateWithCredentials', error);
-  }
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('authenticateWithCredentials', error);
+      }
+    },
+    () => memDb.authenticateWithCredentials(payload)
+  );
 }
 
 export async function registerCredentialsAccount(payload: {
@@ -1281,8 +1382,10 @@ export async function registerCredentialsAccount(payload: {
   idDocumentName: string;
   prcLicense?: string;
 }) {
-  try {
-    await ensureDatabaseSeeded();
+  return withStoreFallback(
+    async () => {
+      try {
+        await ensureDatabaseSeeded();
 
     const [fac] = await db
       .select()
@@ -1312,8 +1415,6 @@ export async function registerCredentialsAccount(payload: {
     const assignedRoles =
       payload.position === 'Records clerk'
         ? ['Non-clinical staff']
-        : payload.position === 'Facility admin'
-        ? ['Facility admin', 'Clinical staff']
         : ['Clinical staff', 'Referral coordinator'];
 
     const [created] = await db.transaction(async (tx) => {
@@ -1339,7 +1440,7 @@ export async function registerCredentialsAccount(payload: {
 
       await tx.insert(notification).values({
         facilityId: payload.facilityId,
-        type: 'info',
+        type: 'user_request',
         title: 'New staff sign-up request',
         description: `${u.fullName} (${u.position}) requested access to ${fac.name}`,
         targetTab: 'users',
@@ -1350,17 +1451,23 @@ export async function registerCredentialsAccount(payload: {
 
     const { passwordHash: _omit, ...safeUser } = created;
     return { pendingApproval: true, user: safeUser };
-  } catch (error) {
-    sanitizeDbError('registerCredentialsAccount', error);
-  }
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('registerCredentialsAccount', error);
+      }
+    },
+    () => memDb.registerCredentialsAccount(payload)
+  );
 }
 
 export async function requestPasswordReset(payload: {
   facilityId?: number;
   identifier: string;
 }) {
-  try {
-    await ensureDatabaseSeeded();
+  return withStoreFallback(
+    async () => {
+      try {
+        await ensureDatabaseSeeded();
     const rawId = payload.identifier.trim().toLowerCase();
     const [matched] = await db
       .select()
@@ -1392,9 +1499,13 @@ export async function requestPasswordReset(payload: {
       message:
         'If an account matches those details, a password reset notice has been routed to your Facility Administrator.',
     };
-  } catch (error) {
-    sanitizeDbError('requestPasswordReset', error);
-  }
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('requestPasswordReset', error);
+      }
+    },
+    () => memDb.requestPasswordReset(payload)
+  );
 }
 
 export async function registerUserProfile(
@@ -1410,8 +1521,10 @@ export async function registerUserProfile(
     prcLicense?: string;
   }
 ) {
-  try {
-    await ensureDatabaseSeeded();
+  return withStoreFallback(
+    async () => {
+      try {
+        await ensureDatabaseSeeded();
     const parts = payload.fullName.trim().split(/\s+/);
     const firstName = (parts[0] || 'Staff').slice(0, 50);
     const lastName = (parts.slice(1).join(' ') || 'Member').slice(0, 50);
@@ -1442,7 +1555,7 @@ export async function registerUserProfile(
         accountType: payload.accountType === 'specialized' ? 'specialized' : 'phc',
         role: isFirstUser ? 'Administrator' : 'User',
         assignedRoles: isFirstUser ? ['Facility admin', ...assignedRoles] : assignedRoles,
-        status: isFirstUser ? 'Active' : 'Active', // Immediately active on verified SSO so demo/testing works end-to-end; pending queue remains testable via Invite/Approval
+        status: isFirstUser ? 'Active' : 'Pending',
         email: payload.email,
         phone: payload.phone || null,
         idDocumentName: payload.idDocumentName || null,
@@ -1460,15 +1573,81 @@ export async function registerUserProfile(
       })
       .returning();
 
+    if (!isFirstUser && upserted.status === 'Pending') {
+      const [fac] = await db
+        .select({ name: facility.name })
+        .from(facility)
+        .where(eq(facility.facilityId, payload.facilityId))
+        .limit(1);
+      await db.insert(notification).values({
+        facilityId: payload.facilityId,
+        type: 'user_request',
+        title: 'New staff sign-up request',
+        description: `${upserted.fullName} (${upserted.position}) requested access to ${fac?.name || 'facility'} via Google`,
+        targetTab: 'users',
+      });
+    }
+
     return upserted;
-  } catch (error) {
-    sanitizeDbError('registerUserProfile', error);
-  }
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('registerUserProfile', error);
+      }
+    },
+    () => memDb.registerUserProfile(firebaseUid, payload)
+  );
+}
+
+export async function switchUserFacility(userId: number, facilityId: number) {
+  return withStoreFallback(
+    async () => {
+      try {
+        await db.update(userInfo).set({ facilityId }).where(eq(userInfo.userId, userId));
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('switchUserFacility', error);
+      }
+    },
+    () => memDb.switchUserFacility(userId, facilityId)
+  );
+}
+
+export async function assertReferralAccessInStore(
+  referralId: number,
+  user: { role: string; facilityId: number }
+): Promise<boolean> {
+  return withStoreFallback(
+    async () => {
+      const [refRow] = await db
+        .select({
+          originFacilityId: referral.originFacilityId,
+          destinationFacilityId: referral.destinationFacilityId,
+        })
+        .from(referral)
+        .where(eq(referral.referralId, referralId))
+        .limit(1);
+
+      if (!refRow) {
+        throw new HttpError(404, 'Referral not found');
+      }
+      if (
+        user.role !== 'Administrator' &&
+        user.facilityId !== refRow.originFacilityId &&
+        user.facilityId !== refRow.destinationFacilityId
+      ) {
+        throw new HttpError(403, 'Not authorized for this referral');
+      }
+      return true;
+    },
+    () => memDb.assertReferralAccess(referralId, user)
+  );
 }
 
 export async function getFullBootstrapState(currentUserId: number) {
-  try {
-    await ensureDatabaseSeeded();
+  return withStoreFallback(
+    async () => {
+      try {
+        await ensureDatabaseSeeded();
 
     const [
       allFacilities,
@@ -1559,17 +1738,37 @@ export async function getFullBootstrapState(currentUserId: number) {
       createdAt: u.createdAt,
     }));
 
+    const resolvedCurrentUser =
+      sanitizedUsers.find((u) => u.userId === currentUser.userId) || sanitizedUsers[0];
+    const isSystemAdmin = resolvedCurrentUser.role === 'Administrator';
+    const isFacilityAdmin =
+      isSystemAdmin || resolvedCurrentUser.assignedRoles.includes('Facility admin');
+    const visibleNotifications = allNotifications.filter((n) => {
+      const isUserRequest = n.type === 'user_request' || n.targetTab === 'users';
+      if (isUserRequest) {
+        return (
+          isSystemAdmin ||
+          (isFacilityAdmin && n.facilityId === resolvedCurrentUser.facilityId)
+        );
+      }
+      return n.facilityId === null || n.facilityId === resolvedCurrentUser.facilityId;
+    });
+
     return {
-      currentUser: sanitizedUsers.find((u) => u.userId === currentUser.userId) || sanitizedUsers[0],
+      currentUser: resolvedCurrentUser,
       facilities: enrichedFacilities,
       referrals: enrichedReferrals,
       users: sanitizedUsers,
-      notifications: allNotifications,
+      notifications: visibleNotifications,
       roleAuditLogs: allAudits,
     };
-  } catch (error) {
-    sanitizeDbError('getFullBootstrapState', error);
-  }
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('getFullBootstrapState', error);
+      }
+    },
+    () => memDb.getFullBootstrapState(currentUserId)
+  );
 }
 
 export async function createReferralRecord(
@@ -1599,8 +1798,10 @@ export async function createReferralRecord(
     isDraft?: boolean;
   }
 ) {
-  try {
-    return await db.transaction(async (tx) => {
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
       const nameParts = data.patientFullName.split(',');
       let lastName = 'Patient';
       let firstName = 'Unnamed';
@@ -1710,10 +1911,14 @@ export async function createReferralRecord(
       }
 
       return { createdRef, destName: destFac?.name || 'Receiving Facility' };
-    });
-  } catch (error) {
-    sanitizeDbError('createReferralRecord', error);
-  }
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('createReferralRecord', error);
+      }
+    },
+    () => memDb.createReferralRecord(userId, originFacilityId, data)
+  );
 }
 
 export async function respondToReferral(
@@ -1726,8 +1931,10 @@ export async function respondToReferral(
     alternativeFacilityId?: number;
   }
 ) {
-  try {
-    return await db.transaction(async (tx) => {
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
       const [existing] = await tx
         .select()
         .from(referral)
@@ -1833,10 +2040,14 @@ export async function respondToReferral(
       });
 
       return { referralId, currentStatus: nextStatus };
-    });
-  } catch (error) {
-    sanitizeDbError('respondToReferral', error);
-  }
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('respondToReferral', error);
+      }
+    },
+    () => memDb.respondToReferral(referralId, actorUser, payload)
+  );
 }
 
 export async function advanceReferralTransport(
@@ -1850,8 +2061,10 @@ export async function advanceReferralTransport(
     distanceLeftKm?: string;
   }
 ) {
-  try {
-    return await db.transaction(async (tx) => {
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
       const [existing] = await tx
         .select()
         .from(referral)
@@ -1953,10 +2166,14 @@ export async function advanceReferralTransport(
       });
 
       return { referralId, currentStatus: nextStatus };
-    });
-  } catch (error) {
-    sanitizeDbError('advanceReferralTransport', error);
-  }
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('advanceReferralTransport', error);
+      }
+    },
+    () => memDb.advanceReferralTransport(referralId, actorName, payload)
+  );
 }
 
 export async function postReferralMessage(
@@ -1966,8 +2183,10 @@ export async function postReferralMessage(
   senderName: string,
   messageText: string
 ) {
-  try {
-    return await db.transaction(async (tx) => {
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
       const [msg] = await tx
         .insert(referralMessage)
         .values({
@@ -1999,10 +2218,14 @@ export async function postReferralMessage(
       }
 
       return msg;
-    });
-  } catch (error) {
-    sanitizeDbError('postReferralMessage', error);
-  }
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('postReferralMessage', error);
+      }
+    },
+    () => memDb.postReferralMessage(referralId, senderFacilityId, senderUserId, senderName, messageText)
+  );
 }
 
 export async function saveOrSendBackReferral(
@@ -2020,8 +2243,10 @@ export async function saveOrSendBackReferral(
     submit: boolean;
   }
 ) {
-  try {
-    return await db.transaction(async (tx) => {
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
       const [ref] = await tx
         .select()
         .from(referral)
@@ -2095,37 +2320,47 @@ export async function saveOrSendBackReferral(
       }
 
       return { referralId, reportStatus };
-    });
-  } catch (error) {
-    sanitizeDbError('saveOrSendBackReferral', error);
-  }
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('saveOrSendBackReferral', error);
+      }
+    },
+    () => memDb.saveOrSendBackReferral(referralId, payload)
+  );
 }
 
 export async function acknowledgeBackReferral(referralId: number, actorName: string) {
-  try {
-    return await db.transaction(async (tx) => {
-      await tx
-        .update(backReferral)
-        .set({ phcAcknowledged: 'Done' })
-        .where(eq(backReferral.referralId, referralId));
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
+          await tx
+            .update(backReferral)
+            .set({ phcAcknowledged: 'Done' })
+            .where(eq(backReferral.referralId, referralId));
 
-      await tx
-        .update(referral)
-        .set({ currentStatus: 'Completed', updatedAt: new Date() })
-        .where(eq(referral.referralId, referralId));
+          await tx
+            .update(referral)
+            .set({ currentStatus: 'Completed', updatedAt: new Date() })
+            .where(eq(referral.referralId, referralId));
 
-      await tx.insert(statusLog).values({
-        referralId,
-        status: 'Completed',
-        title: 'Back-referral acknowledged by PHC',
-        actor: actorName,
-      });
+          await tx.insert(statusLog).values({
+            referralId,
+            status: 'Completed',
+            title: 'Back-referral acknowledged by PHC',
+            actor: actorName,
+          });
 
-      return { referralId, phcAcknowledged: 'Done' };
-    });
-  } catch (error) {
-    sanitizeDbError('acknowledgeBackReferral', error);
-  }
+          return { referralId, phcAcknowledged: 'Done' };
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('acknowledgeBackReferral', error);
+      }
+    },
+    () => memDb.acknowledgeBackReferral(referralId, actorName)
+  );
 }
 
 export async function updateFacilityServices(
@@ -2133,8 +2368,10 @@ export async function updateFacilityServices(
   services: Array<{ serviceName: string; availabilityStatus: 'Available' | 'Limited' | 'Unavailable' }>,
   intakeStatus?: 'Accepting referrals' | 'Limited intake' | 'Not accepting'
 ) {
-  try {
-    return await db.transaction(async (tx) => {
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
       for (const s of services) {
         const existing = await tx
           .select()
@@ -2180,33 +2417,43 @@ export async function updateFacilityServices(
         .where(eq(facility.facilityId, facilityId));
 
       return { facilityId, intakeStatus: computedIntake };
-    });
-  } catch (error) {
-    sanitizeDbError('updateFacilityServices', error);
-  }
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('updateFacilityServices', error);
+      }
+    },
+    () => memDb.updateFacilityServices(facilityId, services, intakeStatus)
+  );
 }
 
 export async function updateFacilityDetails(
   facilityId: number,
   data: { name: string; address: string; contactNo: string; email: string; intakeStatus: 'Accepting referrals' | 'Limited intake' | 'Not accepting' }
 ) {
-  try {
-    const [updated] = await db
-      .update(facility)
-      .set({
-        name: data.name,
-        address: data.address,
-        contactNo: data.contactNo,
-        email: data.email,
-        intakeStatus: data.intakeStatus,
-        lastUpdated: new Date(),
-      })
-      .where(eq(facility.facilityId, facilityId))
-      .returning();
-    return updated;
-  } catch (error) {
-    sanitizeDbError('updateFacilityDetails', error);
-  }
+  return withStoreFallback(
+    async () => {
+      try {
+        const [updated] = await db
+          .update(facility)
+          .set({
+            name: data.name,
+            address: data.address,
+            contactNo: data.contactNo,
+            email: data.email,
+            intakeStatus: data.intakeStatus,
+            lastUpdated: new Date(),
+          })
+          .where(eq(facility.facilityId, facilityId))
+          .returning();
+        return updated;
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('updateFacilityDetails', error);
+      }
+    },
+    () => memDb.updateFacilityDetails(facilityId, data)
+  );
 }
 
 export async function updateCurrentUserProfile(
@@ -2224,28 +2471,34 @@ export async function updateCurrentUserProfile(
     };
   }
 ) {
-  try {
-    const updateData: Partial<typeof userInfo.$inferInsert> = {};
-    if (data.fullName !== undefined) {
-      updateData.fullName = data.fullName;
-      const parts = data.fullName.trim().split(/\s+/);
-      updateData.firstName = (parts[0] || 'User').slice(0, 50);
-      updateData.lastName = (parts.slice(1).join(' ') || 'Name').slice(0, 50);
-    }
-    if (data.prcLicense !== undefined) updateData.prcLicense = data.prcLicense;
-    if (data.phone !== undefined) updateData.phone = data.phone;
-    if (data.twoStepEnabled !== undefined) updateData.twoStepEnabled = data.twoStepEnabled;
-    if (data.notifPrefs !== undefined) updateData.notifPrefs = data.notifPrefs;
+  return withStoreFallback(
+    async () => {
+      try {
+        const updateData: Partial<typeof userInfo.$inferInsert> = {};
+        if (data.fullName !== undefined) {
+          updateData.fullName = data.fullName;
+          const parts = data.fullName.trim().split(/\s+/);
+          updateData.firstName = (parts[0] || 'User').slice(0, 50);
+          updateData.lastName = (parts.slice(1).join(' ') || 'Name').slice(0, 50);
+        }
+        if (data.prcLicense !== undefined) updateData.prcLicense = data.prcLicense;
+        if (data.phone !== undefined) updateData.phone = data.phone;
+        if (data.twoStepEnabled !== undefined) updateData.twoStepEnabled = data.twoStepEnabled;
+        if (data.notifPrefs !== undefined) updateData.notifPrefs = data.notifPrefs;
 
-    const [updated] = await db
-      .update(userInfo)
-      .set(updateData)
-      .where(eq(userInfo.userId, userId))
-      .returning();
-    return updated;
-  } catch (error) {
-    sanitizeDbError('updateCurrentUserProfile', error);
-  }
+        const [updated] = await db
+          .update(userInfo)
+          .set(updateData)
+          .where(eq(userInfo.userId, userId))
+          .returning();
+        return updated;
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('updateCurrentUserProfile', error);
+      }
+    },
+    () => memDb.updateCurrentUserProfile(userId, data)
+  );
 }
 
 export async function handleStaffApproval(
@@ -2253,32 +2506,38 @@ export async function handleStaffApproval(
   actorName: string,
   decision: 'approve' | 'reject'
 ) {
-  try {
-    return await db.transaction(async (tx) => {
-      const [target] = await tx
-        .select()
-        .from(userInfo)
-        .where(eq(userInfo.userId, targetUserId));
-      if (!target) throw new Error('User not found');
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
+          const [target] = await tx
+            .select()
+            .from(userInfo)
+            .where(eq(userInfo.userId, targetUserId));
+          if (!target) throw new Error('User not found');
 
-      const nextStatus = decision === 'approve' ? 'Active' : 'Rejected';
+          const nextStatus = decision === 'approve' ? 'Active' : 'Rejected';
 
-      await tx
-        .update(userInfo)
-        .set({ status: nextStatus })
-        .where(eq(userInfo.userId, targetUserId));
+          await tx
+            .update(userInfo)
+            .set({ status: nextStatus })
+            .where(eq(userInfo.userId, targetUserId));
 
-      await tx.insert(roleAuditLog).values({
-        facilityId: target.facilityId,
-        actorName,
-        description: `${actorName} ${decision === 'approve' ? 'approved' : 'rejected'} ${target.fullName}`,
-      });
+          await tx.insert(roleAuditLog).values({
+            facilityId: target.facilityId,
+            actorName,
+            description: `${actorName} ${decision === 'approve' ? 'approved' : 'rejected'} ${target.fullName}`,
+          });
 
-      return { userId: targetUserId, status: nextStatus };
-    });
-  } catch (error) {
-    sanitizeDbError('handleStaffApproval', error);
-  }
+          return { userId: targetUserId, status: nextStatus };
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('handleStaffApproval', error);
+      }
+    },
+    () => memDb.handleStaffApproval(targetUserId, actorName, decision)
+  );
 }
 
 export async function updateStaffRolesAndStatus(
@@ -2289,43 +2548,49 @@ export async function updateStaffRolesAndStatus(
     status: 'Active' | 'Suspended';
   }
 ) {
-  try {
-    return await db.transaction(async (tx) => {
-      const [target] = await tx
-        .select()
-        .from(userInfo)
-        .where(eq(userInfo.userId, targetUserId));
-      if (!target) throw new Error('User not found');
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
+          const [target] = await tx
+            .select()
+            .from(userInfo)
+            .where(eq(userInfo.userId, targetUserId));
+          if (!target) throw new Error('User not found');
 
-      const nextSystemRole = payload.assignedRoles.includes('Facility admin')
-        ? 'Administrator'
-        : payload.assignedRoles.some((r) => r.startsWith('Unit head') || r === 'Referral coordinator')
-        ? 'Moderator'
-        : 'User';
+          const nextSystemRole = payload.assignedRoles.includes('Facility admin')
+            ? 'Administrator'
+            : payload.assignedRoles.some((r) => r.startsWith('Unit head') || r === 'Referral coordinator')
+            ? 'Moderator'
+            : 'User';
 
-      await tx
-        .update(userInfo)
-        .set({
-          assignedRoles: payload.assignedRoles,
-          role: nextSystemRole,
-          status: payload.status,
-        })
-        .where(eq(userInfo.userId, targetUserId));
+          await tx
+            .update(userInfo)
+            .set({
+              assignedRoles: payload.assignedRoles,
+              role: nextSystemRole,
+              status: payload.status,
+            })
+            .where(eq(userInfo.userId, targetUserId));
 
-      await tx.insert(roleAuditLog).values({
-        facilityId: target.facilityId,
-        actorName,
-        description:
-          payload.status === 'Suspended' && target.status !== 'Suspended'
-            ? `${actorName} suspended ${target.fullName}`
-            : `${actorName} updated roles for ${target.fullName} (${payload.assignedRoles.join(', ')})`,
-      });
+          await tx.insert(roleAuditLog).values({
+            facilityId: target.facilityId,
+            actorName,
+            description:
+              payload.status === 'Suspended' && target.status !== 'Suspended'
+                ? `${actorName} suspended ${target.fullName}`
+                : `${actorName} updated roles for ${target.fullName} (${payload.assignedRoles.join(', ')})`,
+          });
 
-      return { userId: targetUserId, status: payload.status };
-    });
-  } catch (error) {
-    sanitizeDbError('updateStaffRolesAndStatus', error);
-  }
+          return { userId: targetUserId, status: payload.status };
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('updateStaffRolesAndStatus', error);
+      }
+    },
+    () => memDb.updateStaffRolesAndStatus(targetUserId, actorName, payload)
+  );
 }
 
 export async function inviteStaffMember(
@@ -2338,67 +2603,86 @@ export async function inviteStaffMember(
     assignedRoles: string[];
   }
 ) {
-  try {
-    return await db.transaction(async (tx) => {
-      const parts = payload.fullName.trim().split(/\s+/);
-      const firstName = (parts[0] || 'Staff').slice(0, 50);
-      const lastName = (parts.slice(1).join(' ') || 'Member').slice(0, 50);
-      const systemRole = payload.assignedRoles.includes('Facility admin')
-        ? 'Administrator'
-        : 'User';
+  return withStoreFallback(
+    async () => {
+      try {
+        return await db.transaction(async (tx) => {
+          const parts = payload.fullName.trim().split(/\s+/);
+          const firstName = (parts[0] || 'Staff').slice(0, 50);
+          const lastName = (parts.slice(1).join(' ') || 'Member').slice(0, 50);
+          const systemRole = payload.assignedRoles.includes('Facility admin')
+            ? 'Administrator'
+            : 'User';
 
-      const [created] = await tx
-        .insert(userInfo)
-        .values({
-          facilityId,
-          firstName,
-          lastName,
-          fullName: payload.fullName,
-          position: payload.position,
-          role: systemRole,
-          assignedRoles: payload.assignedRoles,
-          status: 'Pending',
-          email: payload.email,
-          idDocumentName: 'Admin_Invitation',
-        })
-        .returning();
+          const [created] = await tx
+            .insert(userInfo)
+            .values({
+              facilityId,
+              firstName,
+              lastName,
+              fullName: payload.fullName,
+              position: payload.position,
+              role: systemRole,
+              assignedRoles: payload.assignedRoles,
+              status: 'Pending',
+              email: payload.email,
+              idDocumentName: 'Admin_Invitation',
+            })
+            .returning();
 
-      await tx.insert(roleAuditLog).values({
-        facilityId,
-        actorName,
-        description: `${actorName} invited ${payload.fullName} (${payload.position})`,
-      });
+          await tx.insert(roleAuditLog).values({
+            facilityId,
+            actorName,
+            description: `${actorName} invited ${payload.fullName} (${payload.position})`,
+          });
 
-      return created;
-    });
-  } catch (error) {
-    sanitizeDbError('inviteStaffMember', error);
-  }
+          return created;
+        });
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('inviteStaffMember', error);
+      }
+    },
+    () => memDb.inviteStaffMember(facilityId, actorName, payload)
+  );
 }
 
-export async function markNotificationRead(notificationId?: number, facilityId?: number) {
-  try {
-    if (notificationId) {
-      await db
-        .update(notification)
-        .set({ isRead: true })
-        .where(
-          facilityId
-            ? and(
-                eq(notification.notificationId, notificationId),
-                eq(notification.facilityId, facilityId)
-              )
-            : eq(notification.notificationId, notificationId)
-        );
-    } else if (facilityId) {
-      await db
-        .update(notification)
-        .set({ isRead: true })
-        .where(eq(notification.facilityId, facilityId));
-    } else {
-      await db.update(notification).set({ isRead: true });
-    }
-  } catch (error) {
-    sanitizeDbError('markNotificationRead', error);
-  }
+export async function markNotificationRead(
+  notificationId?: number,
+  facilityId?: number,
+  includeAdminRequests = false
+) {
+  return withStoreFallback(
+    async () => {
+      try {
+        const accessFilter = facilityId
+          ? includeAdminRequests
+            ? sql`(${notification.facilityId} = ${facilityId} OR ${notification.facilityId} IS NULL OR ${notification.type} = 'user_request' OR ${notification.targetTab} = 'users')`
+            : sql`(${notification.facilityId} = ${facilityId} OR ${notification.facilityId} IS NULL)`
+          : undefined;
+
+        if (notificationId) {
+          await db
+            .update(notification)
+            .set({ isRead: true })
+            .where(
+              accessFilter
+                ? and(eq(notification.notificationId, notificationId), accessFilter)
+                : eq(notification.notificationId, notificationId)
+            );
+        } else if (accessFilter) {
+          await db
+            .update(notification)
+            .set({ isRead: true })
+            .where(accessFilter);
+        } else {
+          await db.update(notification).set({ isRead: true });
+        }
+      } catch (error) {
+        if (isDbConnectivityError(error)) throw error;
+        sanitizeDbError('markNotificationRead', error);
+      }
+    },
+    () => memDb.markNotificationRead(notificationId, facilityId, includeAdminRequests)
+  );
 }

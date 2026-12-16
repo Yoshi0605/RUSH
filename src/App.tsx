@@ -15,6 +15,7 @@ import {
   Loader2,
   MessageSquare,
   Settings,
+  UserPlus,
   Users,
   AlertCircle,
 } from 'lucide-react';
@@ -434,6 +435,13 @@ export default function App() {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error || 'Registration failed');
       }
+      const regBody = await res.json().catch(() => ({}));
+      if (regBody?.pendingApproval) {
+        await logOut();
+        setAuthMode('login');
+        triggerToast('Account submitted for Facility Administrator approval.');
+        return;
+      }
       await loadBootstrap();
       triggerToast('Welcome to RUSH! Your facility account is ready.');
     } catch (err) {
@@ -448,6 +456,7 @@ export default function App() {
     setCustomSessionActive(false);
     await logOut();
     setAppData(null);
+    setDataError(null);
     setAuthMode('login');
   };
 
@@ -536,16 +545,30 @@ export default function App() {
       <div className="min-h-screen bg-[#EDF3FB] flex items-center justify-center p-6">
         {dataError ? (
           <div className="bg-white rounded-2xl p-6 max-w-md w-full border border-slate-200 shadow-sm space-y-3 text-center">
-            <AlertCircle className="w-8 h-8 text-[#CC0000] mx-auto" />
-            <h2 className="text-sm font-bold text-slate-900">Unable to load RUSH workspace</h2>
-            <p className="text-xs text-slate-500">{dataError}</p>
+            <AlertCircle
+              className={`w-8 h-8 mx-auto ${
+                dataError.toLowerCase().includes('pending')
+                  ? 'text-amber-500'
+                  : 'text-[#CC0000]'
+              }`}
+            />
+            <h2 className="text-sm font-bold text-slate-900">
+              {dataError.toLowerCase().includes('pending')
+                ? 'Account Pending Administrator Approval'
+                : 'Unable to load RUSH workspace'}
+            </h2>
+            <p className="text-xs text-slate-500">
+              {dataError.toLowerCase().includes('pending')
+                ? 'Your account has been submitted and your Facility Administrator has been notified in Users & roles. Once approved, click below to enter RUSH.'
+                : dataError}
+            </p>
             <div className="flex justify-center gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => loadBootstrap()}
                 className="px-4 py-2 rounded-full bg-[#1C75B4] text-white text-xs font-semibold cursor-pointer"
               >
-                Retry
+                {dataError.toLowerCase().includes('pending') ? 'Check Approval Status' : 'Retry'}
               </button>
               <button
                 type="button"
@@ -569,12 +592,15 @@ export default function App() {
   }
 
   const { currentUser, facilities, referrals, users, notifications, roleAuditLogs } = appData;
-  const unreadCount = notifications.filter((n) => !n.isRead).length;
-  const unreadBadge = formatNotificationBadge(unreadCount);
-
   const isAdmin =
     currentUser.role === 'Administrator' ||
     currentUser.assignedRoles.includes('Facility admin');
+
+  const visibleNotifications = isAdmin
+    ? notifications
+    : notifications.filter((n) => n.type !== 'user_request' && n.targetTab !== 'users');
+  const unreadCount = visibleNotifications.filter((n) => !n.isRead).length;
+  const unreadBadge = formatNotificationBadge(unreadCount);
 
   const navItems: Array<{
     id: ActiveTab;
@@ -631,6 +657,12 @@ export default function App() {
             <HelpCircle className="w-4 h-4" />
           </div>
         );
+      case 'user_request':
+        return (
+          <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+            <UserPlus className="w-4 h-4" />
+          </div>
+        );
       default:
         return (
           <div className="w-8 h-8 rounded-lg bg-purple-50 text-purple-600 flex items-center justify-center shrink-0">
@@ -641,7 +673,7 @@ export default function App() {
   };
 
   const displayedNotifs =
-    notifFilter === 'unread' ? notifications.filter((n) => !n.isRead) : notifications;
+    notifFilter === 'unread' ? visibleNotifications.filter((n) => !n.isRead) : visibleNotifications;
 
   const notificationBellNode = (
     <div className="relative" ref={notifRef}>

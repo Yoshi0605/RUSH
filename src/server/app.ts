@@ -1,10 +1,8 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { eq } from 'drizzle-orm';
-import { db } from '../db/index.ts';
-import { referral, userInfo } from '../db/schema.ts';
 import {
   acknowledgeBackReferral,
   advanceReferralTransport,
+  assertReferralAccessInStore,
   authenticateWithCredentials,
   createReferralRecord,
   getFullBootstrapState,
@@ -19,6 +17,7 @@ import {
   requestPasswordReset,
   respondToReferral,
   saveOrSendBackReferral,
+  switchUserFacility,
   syncOrFetchUser,
   updateCurrentUserProfile,
   updateFacilityDetails,
@@ -107,26 +106,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     referralId: number,
     user: { role: string; facilityId: number }
   ): Promise<boolean> => {
-    const [refRow] = await db
-      .select({
-        originFacilityId: referral.originFacilityId,
-        destinationFacilityId: referral.destinationFacilityId,
-      })
-      .from(referral)
-      .where(eq(referral.referralId, referralId))
-      .limit(1);
-
-    if (!refRow) {
-      throw new HttpError(404, 'Referral not found');
-    }
-    if (
-      user.role !== 'Administrator' &&
-      user.facilityId !== refRow.originFacilityId &&
-      user.facilityId !== refRow.destinationFacilityId
-    ) {
-      throw new HttpError(403, 'Not authorized for this referral');
-    }
-    return true;
+    return await assertReferralAccessInStore(referralId, user);
   };
 
   // Health endpoint
@@ -175,6 +155,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         password: rawPassword,
       });
 
+      broadcastSync('user:updated');
       res.json(session);
     } catch (error) {
       handleApiError(res, 'Credential login error', error, 'Unable to sign in');
@@ -338,7 +319,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         prcLicense: trimmedPrc || undefined,
       });
       broadcastSync('user:registered');
-      res.json({ user });
+      res.json({ user, pendingApproval: user.status === 'Pending' });
     } catch (error) {
       handleApiError(res, 'Google register error', error, 'Registration failed');
     }
@@ -356,6 +337,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         req.user!.userId
       );
       if (user.status !== 'Active') {
+        broadcastSync('user:registered');
         res.status(403).json({ error: `Account is currently ${user.status.toLowerCase()}.` });
         return;
       }
@@ -379,7 +361,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         res.status(403).json({ error: 'Only facility administrators can switch active facility' });
         return;
       }
-      await db.update(userInfo).set({ facilityId }).where(eq(userInfo.userId, user.userId));
+      await switchUserFacility(user.userId, facilityId);
       broadcastSync('user:facility_switched');
       res.json({ ok: true, facilityId });
     } catch (error) {
@@ -1090,14 +1072,15 @@ export function createApiApp(options: ApiAppOptions = {}) {
     }
   });
 
-  // Mark notification(s) as read
+  // Mark notification(s) as read (strictly scoped to user's facility, plus admin requests for Administrator)
   app.patch('/api/notifications/read', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = await resolveActiveUser(req);
       const notificationId = req.body?.notificationId ? Number(req.body.notificationId) : undefined;
       await markNotificationRead(
         notificationId,
-        user.role === 'Administrator' ? undefined : user.facilityId
+        user.facilityId,
+        user.role === 'Administrator'
       );
       broadcastSync('notification:read');
       res.json({ ok: true });

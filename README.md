@@ -84,7 +84,8 @@ rush/
 │   │   └── UsersRolesView.tsx      # Admin staff approvals, role assignments & invite modal
 │   ├── db/
 │   │   ├── drizzle.config.ts   # Drizzle Kit schema & migration configuration
-│   │   ├── index.ts            # PostgreSQL connection pool (Supabase / DATABASE_URL / Cloud SQL)
+│   │   ├── index.ts            # PostgreSQL connection pool (Supabase / Localhost / Cloud SQL)
+│   │   ├── memory-store.ts     # Automatic in-memory fallback store when no DB is configured
 │   │   ├── queries.ts          # Transactional referral, facility, chat & auth database queries
 │   │   └── schema.ts           # Drizzle PostgreSQL schema definition
 │   ├── lib/
@@ -101,6 +102,10 @@ rush/
 │   ├── App.tsx                 # Root workspace shell, navigation, notifications & WebSocket sync
 │   ├── index.css               # Global Tailwind CSS v4 styles
 │   └── main.tsx                # React application entry point
+├── tests/
+│   ├── unit.test.ts            # Validation, cryptography & domain formatter unit tests
+│   ├── integration.test.ts     # Express API, RBAC & clinical validation integration tests
+│   └── system.test.ts          # End-to-end staff approval, referral & notification isolation flows
 ├── .env.example                # Environment variable template
 ├── index.html                  # HTML entry point & metadata
 ├── metadata.json               # Application manifest & capabilities
@@ -145,10 +150,11 @@ npm run dev
 ```
 Open `http://localhost:3000` in your browser.
 
-### 4. Type-Check, Production Build & Deployment
+### 4. Testing, Type-Check, Production Build & Deployment
 
-Run TypeScript validation and build the production bundle:
+Run the automated Unit, Integration, and System tests, TypeScript check, and production bundle:
 ```bash
+npm test
 npm run lint
 npm run build
 ```

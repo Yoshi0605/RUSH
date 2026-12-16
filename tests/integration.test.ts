@@ -1,0 +1,218 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createApiApp } from '../src/server/app.ts';
+import { resetMemoryStoreForTests } from '../src/db/memory-store.ts';
+import { signSessionToken } from '../src/lib/session.ts';
+import { syncOrFetchUser } from '../src/db/queries.ts';
+
+let server: http.Server;
+let baseUrl = '';
+
+async function startServer() {
+  resetMemoryStoreForTests();
+  const app = createApiApp();
+  server = http.createServer(app);
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address() as AddressInfo;
+  baseUrl = `http://127.0.0.1:${addr.port}`;
+}
+
+async function stopServer() {
+  if (server) {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+describe('Integration Tests — API Routes, RBAC & Validation', () => {
+  beforeEach(async () => {
+    await startServer();
+  });
+
+  afterEach(async () => {
+    await stopServer();
+  });
+
+  it('serves health and public facility list without requiring auth', async () => {
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    assert.deepEqual(await healthRes.json(), { ok: true });
+
+    const facRes = await fetch(`${baseUrl}/api/public/facilities`);
+    assert.equal(facRes.status, 200);
+    const facJson = await facRes.json();
+    assert.ok(Array.isArray(facJson.facilities));
+    assert.ok(facJson.facilities.length >= 5);
+
+    const unauthBootstrap = await fetch(`${baseUrl}/api/bootstrap`);
+    assert.equal(unauthBootstrap.status, 401);
+  });
+
+  it('enforces First-Admin-Only RBAC for Google sign-ins and notifies admins of pending sign-ups', async () => {
+    // 1st Google sign-in becomes Administrator (Active)
+    const firstGoogle = await syncOrFetchUser('google-uid-first-001', 'first.admin@gmail.com', 'First Admin', 5);
+    assert.equal(firstGoogle.role, 'Administrator');
+    assert.equal(firstGoogle.status, 'Active');
+
+    // 2nd Google sign-in starts as User (Pending) and triggers a user_request notification
+    const secondGoogle = await syncOrFetchUser('google-uid-second-002', 'second.nurse@gmail.com', 'Second Nurse', 5);
+    assert.equal(secondGoogle.role, 'User');
+    assert.equal(secondGoogle.status, 'Pending');
+
+    // Pending user is blocked (403) from bootstrap until approved
+    const secondToken = signSessionToken({
+      userId: secondGoogle.userId,
+      uid: `rush-user-${secondGoogle.userId}`,
+      email: secondGoogle.email,
+      facilityId: secondGoogle.facilityId,
+      role: secondGoogle.role,
+    });
+    const pendingBootRes = await fetch(`${baseUrl}/api/bootstrap`, {
+      headers: { Authorization: `Bearer ${secondToken}` },
+    });
+    assert.equal(pendingBootRes.status, 403);
+
+    // First Admin sees the new-user notification in bootstrap
+    const firstToken = signSessionToken({
+      userId: firstGoogle.userId,
+      uid: `rush-user-${firstGoogle.userId}`,
+      email: firstGoogle.email,
+      facilityId: firstGoogle.facilityId,
+      role: firstGoogle.role,
+    });
+    const adminBootRes = await fetch(`${baseUrl}/api/bootstrap`, {
+      headers: { Authorization: `Bearer ${firstToken}` },
+    });
+    assert.equal(adminBootRes.status, 200);
+    const adminBoot = await adminBootRes.json();
+    const signupNotif = adminBoot.notifications.find(
+      (n: { type: string; description: string }) =>
+        n.type === 'user_request' && n.description.includes('second.nurse@gmail.com')
+    );
+    assert.ok(signupNotif, 'Admin should receive a user_request notification for 2nd Google sign-in');
+  });
+
+  it('provisions non-existing credential login strictly as User (non-admin) and blocks admin actions', async () => {
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        facilityId: 5,
+        identifier: 'test_encoder_01',
+        password: 'Password123',
+      }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginJson = await loginRes.json();
+    assert.equal(loginJson.user.role, 'User');
+    assert.equal(loginJson.user.status, 'Active');
+
+    // Standard User cannot approve pending staff (403)
+    const approvalAttempt = await fetch(`${baseUrl}/api/users/6/approval`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${loginJson.token}`,
+      },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(approvalAttempt.status, 403);
+
+    // Non-admin bootstrap hides user_request / Users & roles notifications
+    const userBootRes = await fetch(`${baseUrl}/api/bootstrap`, {
+      headers: { Authorization: `Bearer ${loginJson.token}` },
+    });
+    assert.equal(userBootRes.status, 200);
+    const userBoot = await userBootRes.json();
+    const leakedAdminNotif = userBoot.notifications.find(
+      (n: { type: string; targetTab: string }) => n.type === 'user_request' || n.targetTab === 'users'
+    );
+    assert.equal(leakedAdminNotif, undefined);
+  });
+
+  it('enforces referral clinical validation and immutable staff position', async () => {
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        facilityId: 5,
+        identifier: 'd.santos@rhu-poblacion.gov.ph',
+        password: 'Password123',
+      }),
+    });
+    assert.equal(loginRes.status, 200);
+    const { token } = await loginRes.json();
+
+    // Same-facility referral rejected
+    const sameFacRes = await fetch(`${baseUrl}/api/referrals`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        patientFullName: 'Dela Cruz, Mateo',
+        dob: '1988-05-14',
+        sex: 'Male',
+        complaint: 'Persistent chest tightness',
+        diagnosis: 'Rule out angina',
+        destinationFacilityId: 5,
+        bp: '130/80',
+      }),
+    });
+    assert.equal(sameFacRes.status, 400);
+
+    // Invalid BP (systolic <= diastolic) rejected
+    const badBpRes = await fetch(`${baseUrl}/api/referrals`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        patientFullName: 'Dela Cruz, Mateo',
+        dob: '1988-05-14',
+        sex: 'Male',
+        complaint: 'Persistent chest tightness',
+        diagnosis: 'Rule out angina',
+        destinationFacilityId: 2,
+        bp: '80/120',
+      }),
+    });
+    assert.equal(badBpRes.status, 400);
+
+    // Attempt to mutate locked position rejected
+    const posRes = await fetch(`${baseUrl}/api/me/profile`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        position: 'Facility admin',
+      }),
+    });
+    assert.equal(posRes.status, 400);
+  });
+
+  it('allows signing in with non-existing email on /api/auth/login for testing as standard User', async () => {
+    const nonExistingLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        facilityId: 2,
+        identifier: 'nonexistent.demo@gmail.com',
+        password: 'TestPassword123',
+      }),
+    });
+    assert.equal(nonExistingLogin.status, 200);
+    const data = await nonExistingLogin.json();
+    assert.equal(data.user.email, 'nonexistent.demo@gmail.com');
+    assert.equal(data.user.facilityId, 2);
+    assert.equal(data.user.role, 'User');
+    assert.equal(data.user.status, 'Active');
+  });
+});
