@@ -1,0 +1,6 @@
+{
+  "name": "RUSH — Referral Update & Status Hub",
+  "description": "Centralized real-time electronic patient referral tracking system connecting primary healthcare facilities and specialized receiving hospitals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
