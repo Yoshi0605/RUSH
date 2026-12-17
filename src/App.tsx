@@ -37,7 +37,10 @@ import { BackReferralsView } from './components/BackReferralsView.tsx';
 import { UsersRolesView } from './components/UsersRolesView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import {
+  canAccessUsersRoles,
   formatRelativeTime,
+  getPrimaryDisplayRole,
+  isFacilityAdminUser,
   type BootstrapPayload,
   type PublicFacilityOption,
 } from './types/rush.ts';
@@ -592,11 +595,9 @@ export default function App() {
   }
 
   const { currentUser, facilities, referrals, users, notifications, roleAuditLogs } = appData;
-  const isAdmin =
-    currentUser.role === 'Administrator' ||
-    currentUser.assignedRoles.includes('Facility admin');
+  const canOpenUsersRoles = canAccessUsersRoles(currentUser);
 
-  const visibleNotifications = isAdmin
+  const visibleNotifications = canOpenUsersRoles
     ? notifications
     : notifications.filter((n) => n.type !== 'user_request' && n.targetTab !== 'users');
   const unreadCount = visibleNotifications.filter((n) => !n.isRead).length;
@@ -855,10 +856,12 @@ export default function App() {
               })}
             </nav>
 
-            {isAdmin && (
+            {canOpenUsersRoles && (
               <div className="mt-7 pt-4 border-t border-white/15">
                 <div className="px-3.5 mb-2 text-[10px] font-semibold tracking-wider text-white/75 uppercase">
-                  Admin · facility admins only
+                  {isFacilityAdminUser(currentUser)
+                    ? 'Admin · facility admins only'
+                    : 'Admin · unit head access'}
                 </div>
                 <button
                   type="button"
@@ -895,7 +898,7 @@ export default function App() {
                     {currentUser.fullName}
                   </div>
                   <div className="text-[10px] text-white/80 truncate">
-                    {currentUser.position} · {currentUser.facilityName}
+                    {getPrimaryDisplayRole(currentUser)} · {currentUser.facilityName}
                   </div>
                 </div>
               </div>
@@ -1062,7 +1065,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'users' && isAdmin && (
+          {activeTab === 'users' && canOpenUsersRoles && (
             <UsersRolesView
               currentUser={currentUser}
               users={users}

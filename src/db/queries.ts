@@ -2,7 +2,12 @@ import { desc, eq, asc, and, sql } from 'drizzle-orm';
 import { db, hasDatabaseConfig } from './index.ts';
 import { memDb, MemoryHttpError } from './memory-store.ts';
 import { hashPassword, signSessionToken, verifyPassword } from '../lib/session.ts';
-import { sortRolesByHierarchy } from '../types/rush.ts';
+import {
+  canAccessUsersRoles,
+  getRoleHierarchyRank,
+  getUserTopRoleRank,
+  sortRolesByHierarchy,
+} from '../types/rush.ts';
 import {
   backReferral,
   bedAvailability,
@@ -1742,14 +1747,13 @@ export async function getFullBootstrapState(currentUserId: number) {
     const resolvedCurrentUser =
       sanitizedUsers.find((u) => u.userId === currentUser.userId) || sanitizedUsers[0];
     const isSystemAdmin = resolvedCurrentUser.role === 'Administrator';
-    const isFacilityAdmin =
-      isSystemAdmin || resolvedCurrentUser.assignedRoles.includes('Facility admin');
+    const canManageUsers = canAccessUsersRoles(resolvedCurrentUser);
     const visibleNotifications = allNotifications.filter((n) => {
       const isUserRequest = n.type === 'user_request' || n.targetTab === 'users';
       if (isUserRequest) {
         return (
           isSystemAdmin ||
-          (isFacilityAdmin && n.facilityId === resolvedCurrentUser.facilityId)
+          (canManageUsers && n.facilityId === resolvedCurrentUser.facilityId)
         );
       }
       return n.facilityId === null || n.facilityId === resolvedCurrentUser.facilityId;
@@ -2505,7 +2509,8 @@ export async function updateCurrentUserProfile(
 export async function handleStaffApproval(
   targetUserId: number,
   actorName: string,
-  decision: 'approve' | 'reject'
+  decision: 'approve' | 'reject',
+  actor?: { role: string; facilityId: number; assignedRoles: string[] }
 ) {
   return withStoreFallback(
     async () => {
@@ -2515,7 +2520,16 @@ export async function handleStaffApproval(
             .select()
             .from(userInfo)
             .where(eq(userInfo.userId, targetUserId));
-          if (!target) throw new Error('User not found');
+          if (!target) throw new HttpError(404, 'User not found');
+
+          if (actor) {
+            if (!canAccessUsersRoles(actor)) {
+              throw new HttpError(403, 'Facility admin or Unit head permission required.');
+            }
+            if (actor.role !== 'Administrator' && target.facilityId !== actor.facilityId) {
+              throw new HttpError(403, 'You can only approve or reject staff within your facility.');
+            }
+          }
 
           const nextStatus = decision === 'approve' ? 'Active' : 'Rejected';
 
@@ -2537,7 +2551,7 @@ export async function handleStaffApproval(
         sanitizeDbError('handleStaffApproval', error);
       }
     },
-    () => memDb.handleStaffApproval(targetUserId, actorName, decision)
+    () => memDb.handleStaffApproval(targetUserId, actorName, decision, actor)
   );
 }
 
@@ -2547,7 +2561,8 @@ export async function updateStaffRolesAndStatus(
   payload: {
     assignedRoles: string[];
     status: 'Active' | 'Suspended';
-  }
+  },
+  actor?: { role: string; facilityId: number; assignedRoles: string[] }
 ) {
   return withStoreFallback(
     async () => {
@@ -2557,9 +2572,30 @@ export async function updateStaffRolesAndStatus(
             .select()
             .from(userInfo)
             .where(eq(userInfo.userId, targetUserId));
-          if (!target) throw new Error('User not found');
+          if (!target) throw new HttpError(404, 'User not found');
 
           const orderedRoles = sortRolesByHierarchy(payload.assignedRoles);
+
+          if (actor) {
+            if (!canAccessUsersRoles(actor)) {
+              throw new HttpError(403, 'Facility admin or Unit head permission required.');
+            }
+            if (actor.role !== 'Administrator' && target.facilityId !== actor.facilityId) {
+              throw new HttpError(403, 'You can only manage staff roles within your facility.');
+            }
+            const actorRank = getUserTopRoleRank(actor);
+            const targetRank = getUserTopRoleRank(target);
+            if (targetRank < actorRank) {
+              throw new HttpError(
+                403,
+                'You cannot modify roles or status for a user with a higher role than yours.'
+              );
+            }
+            if (orderedRoles.some((r) => getRoleHierarchyRank(r) < actorRank)) {
+              throw new HttpError(403, 'You cannot assign a role higher than your own.');
+            }
+          }
+
           const nextSystemRole = orderedRoles.includes('Facility admin')
             ? 'Administrator'
             : orderedRoles.some((r) => r.startsWith('Unit head') || r === 'Referral coordinator')
@@ -2591,7 +2627,7 @@ export async function updateStaffRolesAndStatus(
         sanitizeDbError('updateStaffRolesAndStatus', error);
       }
     },
-    () => memDb.updateStaffRolesAndStatus(targetUserId, actorName, payload)
+    () => memDb.updateStaffRolesAndStatus(targetUserId, actorName, payload, actor)
   );
 }
 

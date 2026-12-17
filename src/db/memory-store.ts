@@ -1,5 +1,10 @@
 import { hashPassword, signSessionToken, verifyPassword } from '../lib/session.ts';
-import { sortRolesByHierarchy } from '../types/rush.ts';
+import {
+  canAccessUsersRoles,
+  getRoleHierarchyRank,
+  getUserTopRoleRank,
+  sortRolesByHierarchy,
+} from '../types/rush.ts';
 import type {
   backReferral,
   bedAvailability,
@@ -1063,14 +1068,13 @@ export const memDb = {
     const resolvedCurrentUser =
       sanitizedUsers.find((u) => u.userId === currentUser.userId) || sanitizedUsers[0];
     const isSystemAdmin = resolvedCurrentUser.role === 'Administrator';
-    const isFacilityAdmin =
-      isSystemAdmin || resolvedCurrentUser.assignedRoles.includes('Facility admin');
+    const canManageUsers = canAccessUsersRoles(resolvedCurrentUser);
     const visibleNotifications = allNotifications.filter((n) => {
       const isUserRequest = n.type === 'user_request' || n.targetTab === 'users';
       if (isUserRequest) {
         return (
           isSystemAdmin ||
-          (isFacilityAdmin && n.facilityId === resolvedCurrentUser.facilityId)
+          (canManageUsers && n.facilityId === resolvedCurrentUser.facilityId)
         );
       }
       return n.facilityId === null || n.facilityId === resolvedCurrentUser.facilityId;
@@ -1656,10 +1660,25 @@ export const memDb = {
     return u;
   },
 
-  handleStaffApproval(targetUserId: number, actorName: string, decision: 'approve' | 'reject') {
+  handleStaffApproval(
+    targetUserId: number,
+    actorName: string,
+    decision: 'approve' | 'reject',
+    actor?: { role: string; facilityId: number; assignedRoles: string[] }
+  ) {
     const s = getStore();
     const target = s.users.find((u) => u.userId === targetUserId);
     if (!target) throw new MemoryHttpError(404, 'User not found');
+
+    if (actor) {
+      if (!canAccessUsersRoles(actor)) {
+        throw new MemoryHttpError(403, 'Facility admin or Unit head permission required.');
+      }
+      if (actor.role !== 'Administrator' && target.facilityId !== actor.facilityId) {
+        throw new MemoryHttpError(403, 'You can only approve or reject staff within your facility.');
+      }
+    }
+
     const nextStatus = decision === 'approve' ? 'Active' : 'Rejected';
     target.status = nextStatus;
 
@@ -1676,13 +1695,35 @@ export const memDb = {
   updateStaffRolesAndStatus(
     targetUserId: number,
     actorName: string,
-    payload: { assignedRoles: string[]; status: 'Active' | 'Suspended' }
+    payload: { assignedRoles: string[]; status: 'Active' | 'Suspended' },
+    actor?: { role: string; facilityId: number; assignedRoles: string[] }
   ) {
     const s = getStore();
     const target = s.users.find((u) => u.userId === targetUserId);
     if (!target) throw new MemoryHttpError(404, 'User not found');
 
     const orderedRoles = sortRolesByHierarchy(payload.assignedRoles);
+
+    if (actor) {
+      if (!canAccessUsersRoles(actor)) {
+        throw new MemoryHttpError(403, 'Facility admin or Unit head permission required.');
+      }
+      if (actor.role !== 'Administrator' && target.facilityId !== actor.facilityId) {
+        throw new MemoryHttpError(403, 'You can only manage staff roles within your facility.');
+      }
+      const actorRank = getUserTopRoleRank(actor);
+      const targetRank = getUserTopRoleRank(target);
+      if (targetRank < actorRank) {
+        throw new MemoryHttpError(
+          403,
+          'You cannot modify roles or status for a user with a higher role than yours.'
+        );
+      }
+      if (orderedRoles.some((r) => getRoleHierarchyRank(r) < actorRank)) {
+        throw new MemoryHttpError(403, 'You cannot assign a role higher than your own.');
+      }
+    }
+
     const nextSystemRole = orderedRoles.includes('Facility admin')
       ? 'Administrator'
       : orderedRoles.some((r) => r.startsWith('Unit head') || r === 'Referral coordinator')

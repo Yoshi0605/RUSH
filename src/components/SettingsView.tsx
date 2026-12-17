@@ -18,7 +18,14 @@ import {
   isValidPhone,
   sanitizePhoneInput,
 } from '../lib/validation.ts';
-import type { Facility, UserProfile } from '../types/rush.ts';
+import {
+  canAccessUsersRoles,
+  getPrimaryDisplayRole,
+  isFacilityAdminUser,
+  sortRolesByHierarchy,
+  type Facility,
+  type UserProfile,
+} from '../types/rush.ts';
 
 interface SettingsViewProps {
   currentUser: UserProfile;
@@ -117,9 +124,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setFacErrors({});
   }, [myFacility?.facilityId]);
 
-  const isAdmin =
-    currentUser.role === 'Administrator' ||
-    currentUser.assignedRoles.includes('Facility admin');
+  const isAdmin = isFacilityAdminUser(currentUser);
+  const canManageUsers = canAccessUsersRoles(currentUser);
+  const primaryRole = getPrimaryDisplayRole(currentUser);
+  const orderedAssignedRoles = sortRolesByHierarchy(currentUser.assignedRoles);
 
   const initials = currentUser.fullName
     .split(/\s+/)
@@ -225,7 +233,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <div className="text-sm font-bold text-slate-900">{currentUser.fullName}</div>
             <div className="text-[11px] text-slate-500">
-              {currentUser.position} · {currentUser.facilityName}
+              {primaryRole} · {currentUser.facilityName}
             </div>
           </div>
         </div>
@@ -249,10 +257,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
-        {isAdmin && (
+        {canManageUsers && (
           <div>
             <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1.5 px-1">
-              Admin · Facility admins only
+              {isAdmin ? 'Admin · Facility admins only' : 'Admin · Unit head access'}
             </div>
             <div className="bg-white rounded-2xl border border-slate-200/60">
               <button
@@ -328,7 +336,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             );
           })}
 
-          {isAdmin && (
+          {canManageUsers && (
             <button
               type="button"
               onClick={onOpenUsersRoles}
@@ -339,7 +347,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span>Users &amp; roles</span>
               </span>
               <span className="bg-[#F3E8FF] text-[#7E22CE] text-[10px] font-bold px-2 py-0.5 rounded-full">
-                Admin
+                {isAdmin ? 'Admin' : 'Unit head'}
               </span>
             </button>
           )}
@@ -379,7 +387,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div>
                   <div className="text-sm font-bold text-slate-900">{currentUser.fullName}</div>
                   <div className="text-xs text-slate-500">
-                    {currentUser.position} · {currentUser.facilityName}
+                    {primaryRole} · {currentUser.facilityName}
                   </div>
                 </div>
               </div>
@@ -527,11 +535,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   className="w-full bg-slate-100 border border-slate-200 rounded-full px-3.5 py-2 text-xs text-slate-500 cursor-not-allowed"
                 />
               </div>
+
+              <div className="sm:col-span-2">
+                <label className="flex items-center gap-1 text-[11px] font-semibold text-slate-700 mb-1">
+                  <span>Assigned roles</span>
+                  <Lock className="w-3 h-3 text-slate-400" aria-hidden="true" />
+                </label>
+                <div
+                  title="Assigned roles are updated by your Facility Administrator or Unit head"
+                  className="w-full bg-slate-100 border border-slate-200 rounded-2xl px-3.5 py-2 text-xs text-slate-600 cursor-not-allowed flex flex-wrap gap-1.5"
+                >
+                  {orderedAssignedRoles.map((r) => (
+                    <span
+                      key={r}
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                        r === 'Facility admin'
+                          ? 'bg-[#FEE2E2] text-[#DC2626]'
+                          : r.startsWith('Unit head')
+                          ? 'bg-[#F3E8FF] text-[#7E22CE]'
+                          : r === 'Referral coordinator'
+                          ? 'bg-[#DBEAFE] text-[#1D4ED8]'
+                          : 'bg-white text-slate-700 border border-slate-200'
+                      }`}
+                    >
+                      {r}
+                    </span>
+                  ))}
+                </div>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2.5 mt-5">
               <span className="text-[11px] text-slate-400">
-                Position, work email, and facility are locked once assigned.
+                Position, assigned roles, work email, and facility are locked and managed by your administrator.
               </span>
               <div className="flex items-center gap-2.5">
                 <button

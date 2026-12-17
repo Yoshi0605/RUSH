@@ -1,9 +1,12 @@
 import React, { useState } from 'react';
-import { Check, FileText, UserPlus, X } from 'lucide-react';
+import { Check, FileText, Lock, UserPlus, X } from 'lucide-react';
 import { SectionTitle, StatusBadge } from './RushBrand.tsx';
 import { EMAIL_REGEX, FIELD_LIMITS } from '../lib/validation.ts';
 import {
   formatRelativeTime,
+  getRoleHierarchyRank,
+  getUserTopRoleRank,
+  isFacilityAdminUser,
   sortRolesByHierarchy,
   sortStaffByRoleHierarchy,
   type RoleAuditLogItem,
@@ -85,9 +88,16 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
     assignedRoles: ['Clinical staff'],
   });
 
-  const pendingApprovals = users.filter((u) => u.status === 'Pending');
+  const isFacilityAdmin = isFacilityAdminUser(currentUser);
+  const actorRank = getUserTopRoleRank(currentUser);
+  const scopedUsers =
+    currentUser.role === 'Administrator'
+      ? users
+      : users.filter((u) => u.facilityId === currentUser.facilityId);
+
+  const pendingApprovals = scopedUsers.filter((u) => u.status === 'Pending');
   const activeOrSuspendedStaff = sortStaffByRoleHierarchy(
-    users.filter((u) => u.status === 'Active' || u.status === 'Suspended')
+    scopedUsers.filter((u) => u.status === 'Active' || u.status === 'Suspended')
   );
 
   const initialsOf = (name: string) => {
@@ -110,14 +120,16 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
         </div>
         <div className="flex items-center gap-2.5">
           {notificationButton}
-          <button
-            type="button"
-            onClick={() => setInviteOpen(true)}
-            className="inline-flex items-center gap-1.5 bg-[#CC0000] hover:bg-[#B30000] text-white text-xs font-bold px-4 py-2 rounded-full transition cursor-pointer"
-          >
-            <UserPlus className="w-3.5 h-3.5" />
-            <span>Invite staff</span>
-          </button>
+          {isFacilityAdmin && (
+            <button
+              type="button"
+              onClick={() => setInviteOpen(true)}
+              className="inline-flex items-center gap-1.5 bg-[#CC0000] hover:bg-[#B30000] text-white text-xs font-bold px-4 py-2 rounded-full transition cursor-pointer"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>Invite staff</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -295,19 +307,29 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
                             <StatusBadge label={member.status} />
                           </td>
                           <td className="py-3 pl-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingUser(member);
-                                setEditRolesList(sortRolesByHierarchy(member.assignedRoles));
-                                setEditStatus(
-                                  member.status === 'Suspended' ? 'Suspended' : 'Active'
-                                );
-                              }}
-                              className="text-xs font-semibold text-[#1C75B4] hover:underline cursor-pointer"
-                            >
-                              Edit roles
-                            </button>
+                            {getUserTopRoleRank(member) >= actorRank ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingUser(member);
+                                  setEditRolesList(sortRolesByHierarchy(member.assignedRoles));
+                                  setEditStatus(
+                                    member.status === 'Suspended' ? 'Suspended' : 'Active'
+                                  );
+                                }}
+                                className="text-xs font-semibold text-[#1C75B4] hover:underline cursor-pointer"
+                              >
+                                Edit roles
+                              </button>
+                            ) : (
+                              <span
+                                title="Cannot modify a user with a higher role than yours"
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400"
+                              >
+                                <Lock className="w-3 h-3" />
+                                <span>Higher role</span>
+                              </span>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -516,26 +538,40 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
                     <div className="flex flex-wrap gap-2">
                       {group.roles.map((roleName) => {
                         const selected = editRolesList.includes(roleName);
+                        const roleHigherThanActor = getRoleHierarchyRank(roleName) < actorRank;
                         return (
                           <button
                             key={roleName}
                             type="button"
-                            onClick={() =>
+                            disabled={roleHigherThanActor}
+                            title={
+                              roleHigherThanActor
+                                ? 'Cannot assign a role higher than your own'
+                                : undefined
+                            }
+                            onClick={() => {
+                              if (roleHigherThanActor) return;
                               setEditRolesList((prev) =>
                                 sortRolesByHierarchy(
                                   prev.includes(roleName)
                                     ? prev.filter((r) => r !== roleName)
                                     : [...prev, roleName]
                                 )
-                              )
-                            }
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
-                              selected
-                                ? 'bg-[#1C75B4] text-white border-[#1C75B4] shadow-2xs'
-                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                              );
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
+                              roleHigherThanActor
+                                ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                                : selected
+                                ? 'bg-[#1C75B4] text-white border-[#1C75B4] shadow-2xs cursor-pointer'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 cursor-pointer'
                             }`}
                           >
-                            {selected && <Check className="w-3 h-3" />}
+                            {roleHigherThanActor ? (
+                              <Lock className="w-3 h-3" />
+                            ) : selected ? (
+                              <Check className="w-3 h-3" />
+                            ) : null}
                             <span>{roleName}</span>
                           </button>
                         );

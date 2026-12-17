@@ -41,6 +41,7 @@ import {
   isValidPhone,
   validateBp,
 } from '../lib/validation.ts';
+import { canAccessUsersRoles } from '../types/rush.ts';
 
 // Lightweight per-IP sliding-window rate limiter for auth endpoints
 const authAttempts = new Map<string, number[]>();
@@ -967,15 +968,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
     }
   });
 
-  // Admin: Approve or reject pending staff sign-up
+  // Admin or Unit head: Approve or reject pending staff sign-up
   app.patch('/api/users/:id/approval', requireAuth, async (req: AuthRequest, res) => {
     try {
       const actor = await resolveActiveUser(req);
-      if (
-        actor.role !== 'Administrator' &&
-        !actor.assignedRoles.includes('Facility admin') &&
-        !actor.assignedRoles.some((r) => r.startsWith('Unit head'))
-      ) {
+      if (actor.status !== 'Active' || !canAccessUsersRoles(actor)) {
         res.status(403).json({ error: 'Facility admin or Unit head permission required' });
         return;
       }
@@ -985,7 +982,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return;
       }
       const decision = req.body?.decision === 'reject' ? 'reject' : 'approve';
-      const result = await handleStaffApproval(targetUserId, actor.fullName, decision);
+      const result = await handleStaffApproval(targetUserId, actor.fullName, decision, {
+        role: actor.role,
+        facilityId: actor.facilityId,
+        assignedRoles: actor.assignedRoles,
+      });
       broadcastSync('user:updated');
       res.json(result);
     } catch (error) {
@@ -993,12 +994,12 @@ export function createApiApp(options: ApiAppOptions = {}) {
     }
   });
 
-  // Admin: Edit roles & status
+  // Admin or Unit head: Edit roles & status (Unit heads cannot modify or assign roles higher than their own)
   app.patch('/api/users/:id/roles', requireAuth, async (req: AuthRequest, res) => {
     try {
       const actor = await resolveActiveUser(req);
-      if (actor.role !== 'Administrator' && !actor.assignedRoles.includes('Facility admin')) {
-        res.status(403).json({ error: 'Facility admin permission required' });
+      if (actor.status !== 'Active' || !canAccessUsersRoles(actor)) {
+        res.status(403).json({ error: 'Facility admin or Unit head permission required' });
         return;
       }
       const targetUserId = Number(req.params.id);
@@ -1007,18 +1008,30 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return;
       }
       const { assignedRoles, status } = req.body || {};
-      if (!Array.isArray(assignedRoles) || assignedRoles.length === 0) {
+      const cleanedRoles = Array.isArray(assignedRoles)
+        ? Array.from(new Set(assignedRoles.map((r) => String(r).trim()).filter(Boolean)))
+        : [];
+      if (cleanedRoles.length === 0) {
         res.status(400).json({ error: 'At least one assigned role is required.' });
         return;
       }
       if (targetUserId === actor.userId && status === 'Suspended') {
-        res.status(400).json({ error: 'You cannot suspend your own active administrator account.' });
+        res.status(400).json({ error: 'You cannot suspend your own active account.' });
         return;
       }
-      const result = await updateStaffRolesAndStatus(targetUserId, actor.fullName, {
-        assignedRoles: assignedRoles.map(String),
-        status: status === 'Suspended' ? 'Suspended' : 'Active',
-      });
+      const result = await updateStaffRolesAndStatus(
+        targetUserId,
+        actor.fullName,
+        {
+          assignedRoles: cleanedRoles,
+          status: status === 'Suspended' ? 'Suspended' : 'Active',
+        },
+        {
+          role: actor.role,
+          facilityId: actor.facilityId,
+          assignedRoles: actor.assignedRoles,
+        }
+      );
       broadcastSync('user:updated');
       res.json(result);
     } catch (error) {

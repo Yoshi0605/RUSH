@@ -215,4 +215,151 @@ describe('Integration Tests — API Routes, RBAC & Validation', () => {
     assert.equal(data.user.role, 'User');
     assert.equal(data.user.status, 'Active');
   });
+
+  it('allows Unit head to approve/reject and edit non-higher roles in facility while blocking higher-role changes', async () => {
+    // R. Gomez (userId 1, Facility 5) is Unit head: ER (Moderator)
+    const unitHeadLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        facilityId: 5,
+        identifier: 'r.gomez@rhu-poblacion.gov.ph',
+        password: 'UnitHeadPassword123',
+      }),
+    });
+    assert.equal(unitHeadLogin.status, 200);
+    const { token: uhToken } = await unitHeadLogin.json();
+
+    // Register a pending staff member in Facility 5
+    const regRes = await fetch(`${baseUrl}/api/auth/register-credentials`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountType: 'phc',
+        fullName: 'Pending Nurse Test',
+        position: 'Nurse',
+        facilityId: 5,
+        email: 'pending.nurse@rhu-poblacion.gov.ph',
+        phone: '0917-123-4567',
+        password: 'Password123',
+        confirmPassword: 'Password123',
+        idDocumentName: 'PRC_Pending.pdf',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const { user: pendingUser } = await regRes.json();
+
+    // Unit head sees user_request notification for Facility 5
+    const bootRes = await fetch(`${baseUrl}/api/bootstrap`, {
+      headers: { Authorization: `Bearer ${uhToken}` },
+    });
+    const bootData = await bootRes.json();
+    assert.ok(
+      bootData.notifications.some(
+        (n: { type: string; description: string }) =>
+          n.type === 'user_request' && n.description.includes('Pending Nurse Test')
+      )
+    );
+
+    // Unit head can approve pending user in Facility 5
+    const approveRes = await fetch(`${baseUrl}/api/users/${pendingUser.userId}/approval`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${uhToken}`,
+      },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(approveRes.status, 200);
+
+    // Unit head can update roles at or below Unit head rank
+    const editLowerRes = await fetch(`${baseUrl}/api/users/${pendingUser.userId}/roles`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${uhToken}`,
+      },
+      body: JSON.stringify({
+        assignedRoles: ['Nurse', 'Referral coordinator'],
+        status: 'Active',
+      }),
+    });
+    assert.equal(editLowerRes.status, 200);
+
+    // Unit head CANNOT assign Facility admin (higher role)
+    const escalateRes = await fetch(`${baseUrl}/api/users/${pendingUser.userId}/roles`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${uhToken}`,
+      },
+      body: JSON.stringify({
+        assignedRoles: ['Facility admin'],
+        status: 'Active',
+      }),
+    });
+    assert.equal(escalateRes.status, 403);
+
+    // Unit head CANNOT modify Facility admin (T. Flores, userId 4)
+    const modifyAdminRes = await fetch(`${baseUrl}/api/users/4/roles`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${uhToken}`,
+      },
+      body: JSON.stringify({
+        assignedRoles: ['Clinical staff'],
+        status: 'Active',
+      }),
+    });
+    assert.equal(modifyAdminRes.status, 403);
+
+    // Unit head CANNOT invite staff (Facility admin only)
+    const inviteAttempt = await fetch(`${baseUrl}/api/users/invite`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${uhToken}`,
+      },
+      body: JSON.stringify({
+        fullName: 'Unauthorized Invite',
+        email: 'unauth.invite@rhu-poblacion.gov.ph',
+        position: 'Nurse',
+      }),
+    });
+    assert.equal(inviteAttempt.status, 403);
+  });
+
+  it('allows all active staff roles including Non-clinical staff and Dispatch to create referrals', async () => {
+    // M. Dela Torre (userId 7, Facility 5) is Non-clinical staff
+    const clerkLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        facilityId: 5,
+        identifier: 'm.delatorre@rhu-poblacion.gov.ph',
+        password: 'ClerkPassword123',
+      }),
+    });
+    assert.equal(clerkLogin.status, 200);
+    const { token: clerkToken } = await clerkLogin.json();
+
+    const refRes = await fetch(`${baseUrl}/api/referrals`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${clerkToken}`,
+      },
+      body: JSON.stringify({
+        patientFullName: 'Aquino, Marco',
+        dob: '1991-04-12',
+        sex: 'Male',
+        complaint: 'Needs tertiary surgical evaluation not available here.',
+        diagnosis: 'Acute cholecystitis',
+        urgency: 'Urgent',
+        destinationFacilityId: 2,
+      }),
+    });
+    assert.equal(refRes.status, 201);
+  });
 });

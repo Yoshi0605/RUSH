@@ -302,3 +302,29 @@ export function sortStaffByRoleHierarchy<
     return a.fullName.localeCompare(b.fullName);
   });
 }
+
+export function getUserTopRoleRank(user: { role?: string; assignedRoles: string[] }): number {
+  if (user.role === 'Administrator' || user.assignedRoles.includes('Facility admin')) {
+    return 0;
+  }
+  if (!user.assignedRoles || user.assignedRoles.length === 0) return 99;
+  return Math.min(...user.assignedRoles.map(getRoleHierarchyRank));
+}
+
+export function isFacilityAdminUser(user: { role?: string; assignedRoles: string[] }): boolean {
+  return user.role === 'Administrator' || user.assignedRoles.includes('Facility admin');
+}
+
+export function canAccessUsersRoles(user: { role?: string; assignedRoles: string[] }): boolean {
+  return (
+    isFacilityAdminUser(user) ||
+    user.assignedRoles.some((r) => r.startsWith('Unit head'))
+  );
+}
+
+export function getPrimaryDisplayRole(user: {
+  assignedRoles: string[];
+  position: string;
+}): string {
+  return sortRolesByHierarchy(user.assignedRoles)[0] || user.position;
+}
