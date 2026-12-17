@@ -4,6 +4,8 @@ import { SectionTitle, StatusBadge } from './RushBrand.tsx';
 import { EMAIL_REGEX, FIELD_LIMITS } from '../lib/validation.ts';
 import {
   formatRelativeTime,
+  sortRolesByHierarchy,
+  sortStaffByRoleHierarchy,
   type RoleAuditLogItem,
   type UserProfile,
 } from '../types/rush.ts';
@@ -26,17 +28,32 @@ interface UsersRolesViewProps {
   }) => Promise<void>;
 }
 
-const AVAILABLE_ROLES = [
-  'Facility admin',
-  'Unit head: ER',
-  'Referral coordinator',
-  'Physician',
-  'Nurse',
-  'Midwife',
-  'Clinical staff',
-  'Non-clinical staff',
-  'Dispatch',
-];
+const ROLE_HIERARCHY_GROUPS = [
+  {
+    tier: 1,
+    category: 'Administration & Leadership',
+    hint: 'Account management & unit approvals',
+    roles: ['Facility admin', 'Unit head: ER'],
+  },
+  {
+    tier: 2,
+    category: 'Referral Coordination',
+    hint: 'Triage incoming referrals & assign units',
+    roles: ['Referral coordinator'],
+  },
+  {
+    tier: 3,
+    category: 'Clinical Care',
+    hint: 'Create, send, and manage clinical referrals',
+    roles: ['Physician', 'Nurse', 'Midwife', 'Clinical staff'],
+  },
+  {
+    tier: 4,
+    category: 'Transport & Support',
+    hint: 'Dispatch coordination & draft encoding',
+    roles: ['Dispatch', 'Non-clinical staff'],
+  },
+] as const;
 
 const getRoleChipStyle = (role: string) => {
   if (role === 'Facility admin') return 'bg-[#FEE2E2] text-[#DC2626]';
@@ -69,8 +86,8 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
   });
 
   const pendingApprovals = users.filter((u) => u.status === 'Pending');
-  const activeOrSuspendedStaff = users.filter(
-    (u) => u.status === 'Active' || u.status === 'Suspended'
+  const activeOrSuspendedStaff = sortStaffByRoleHierarchy(
+    users.filter((u) => u.status === 'Active' || u.status === 'Suspended')
   );
 
   const initialsOf = (name: string) => {
@@ -262,7 +279,7 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
                           </td>
                           <td className="py-3 px-3">
                             <div className="flex flex-wrap gap-1.5">
-                              {member.assignedRoles.map((r) => (
+                              {sortRolesByHierarchy(member.assignedRoles).map((r) => (
                                 <span
                                   key={r}
                                   className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold whitespace-nowrap ${getRoleChipStyle(
@@ -282,7 +299,7 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
                               type="button"
                               onClick={() => {
                                 setEditingUser(member);
-                                setEditRolesList([...member.assignedRoles]);
+                                setEditRolesList(sortRolesByHierarchy(member.assignedRoles));
                                 setEditStatus(
                                   member.status === 'Suspended' ? 'Suspended' : 'Active'
                                 );
@@ -455,7 +472,7 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
       {/* Edit Roles Modal */}
       {editingUser && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl border border-slate-200 space-y-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 shadow-xl border border-slate-200 space-y-4">
             <div className="flex items-start justify-between">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
@@ -472,32 +489,60 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
               </button>
             </div>
 
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-slate-700">Assigned roles</div>
-              <div className="flex flex-wrap gap-2">
-                {AVAILABLE_ROLES.map((roleName) => {
-                  const selected = editRolesList.includes(roleName);
-                  return (
-                    <button
-                      key={roleName}
-                      type="button"
-                      onClick={() =>
-                        setEditRolesList((prev) =>
-                          prev.includes(roleName)
-                            ? prev.filter((r) => r !== roleName)
-                            : [...prev, roleName]
-                        )
-                      }
-                      className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
-                        selected
-                          ? 'bg-[#1C75B4] text-white border-[#1C75B4]'
-                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      {roleName}
-                    </button>
-                  );
-                })}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="text-xs font-semibold text-slate-700">
+                  Assigned roles (ordered by hierarchy)
+                </div>
+                <span className="text-[11px] font-medium text-slate-400">
+                  Highest tier first
+                </span>
+              </div>
+
+              <div className="space-y-2.5">
+                {ROLE_HIERARCHY_GROUPS.map((group) => (
+                  <div
+                    key={group.category}
+                    className="rounded-xl border border-slate-200/80 bg-[#F8FAFC] p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                        {group.tier}. {group.category}
+                      </span>
+                      <span className="text-[10px] text-slate-400 text-right">
+                        {group.hint}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {group.roles.map((roleName) => {
+                        const selected = editRolesList.includes(roleName);
+                        return (
+                          <button
+                            key={roleName}
+                            type="button"
+                            onClick={() =>
+                              setEditRolesList((prev) =>
+                                sortRolesByHierarchy(
+                                  prev.includes(roleName)
+                                    ? prev.filter((r) => r !== roleName)
+                                    : [...prev, roleName]
+                                )
+                              )
+                            }
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                              selected
+                                ? 'bg-[#1C75B4] text-white border-[#1C75B4] shadow-2xs'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            {selected && <Check className="w-3 h-3" />}
+                            <span>{roleName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
 
@@ -536,7 +581,9 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
                 onClick={async () => {
                   await onUpdateRoles(editingUser.userId, {
                     assignedRoles:
-                      editRolesList.length > 0 ? editRolesList : ['Clinical staff'],
+                      editRolesList.length > 0
+                        ? sortRolesByHierarchy(editRolesList)
+                        : ['Clinical staff'],
                     status: editStatus,
                   });
                   setEditingUser(null);

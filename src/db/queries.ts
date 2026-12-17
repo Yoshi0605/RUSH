@@ -2,6 +2,7 @@ import { desc, eq, asc, and, sql } from 'drizzle-orm';
 import { db, hasDatabaseConfig } from './index.ts';
 import { memDb, MemoryHttpError } from './memory-store.ts';
 import { hashPassword, signSessionToken, verifyPassword } from '../lib/session.ts';
+import { sortRolesByHierarchy } from '../types/rush.ts';
 import {
   backReferral,
   bedAvailability,
@@ -1728,7 +1729,7 @@ export async function getFullBootstrapState(currentUserId: number) {
       prcLicense: u.prcLicense,
       accountType: u.accountType,
       role: u.role,
-      assignedRoles: u.assignedRoles,
+      assignedRoles: sortRolesByHierarchy(u.assignedRoles),
       status: u.status,
       email: u.email,
       phone: u.phone,
@@ -2558,16 +2559,17 @@ export async function updateStaffRolesAndStatus(
             .where(eq(userInfo.userId, targetUserId));
           if (!target) throw new Error('User not found');
 
-          const nextSystemRole = payload.assignedRoles.includes('Facility admin')
+          const orderedRoles = sortRolesByHierarchy(payload.assignedRoles);
+          const nextSystemRole = orderedRoles.includes('Facility admin')
             ? 'Administrator'
-            : payload.assignedRoles.some((r) => r.startsWith('Unit head') || r === 'Referral coordinator')
+            : orderedRoles.some((r) => r.startsWith('Unit head') || r === 'Referral coordinator')
             ? 'Moderator'
             : 'User';
 
           await tx
             .update(userInfo)
             .set({
-              assignedRoles: payload.assignedRoles,
+              assignedRoles: orderedRoles,
               role: nextSystemRole,
               status: payload.status,
             })
@@ -2579,7 +2581,7 @@ export async function updateStaffRolesAndStatus(
             description:
               payload.status === 'Suspended' && target.status !== 'Suspended'
                 ? `${actorName} suspended ${target.fullName}`
-                : `${actorName} updated roles for ${target.fullName} (${payload.assignedRoles.join(', ')})`,
+                : `${actorName} updated roles for ${target.fullName} (${orderedRoles.join(', ')})`,
           });
 
           return { userId: targetUserId, status: payload.status };
@@ -2610,7 +2612,8 @@ export async function inviteStaffMember(
           const parts = payload.fullName.trim().split(/\s+/);
           const firstName = (parts[0] || 'Staff').slice(0, 50);
           const lastName = (parts.slice(1).join(' ') || 'Member').slice(0, 50);
-          const systemRole = payload.assignedRoles.includes('Facility admin')
+          const orderedInviteRoles = sortRolesByHierarchy(payload.assignedRoles);
+          const systemRole = orderedInviteRoles.includes('Facility admin')
             ? 'Administrator'
             : 'User';
 
@@ -2623,7 +2626,7 @@ export async function inviteStaffMember(
               fullName: payload.fullName,
               position: payload.position,
               role: systemRole,
-              assignedRoles: payload.assignedRoles,
+              assignedRoles: orderedInviteRoles,
               status: 'Pending',
               email: payload.email,
               idDocumentName: 'Admin_Invitation',

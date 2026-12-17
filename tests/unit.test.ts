@@ -16,7 +16,12 @@ import {
   verifyPassword,
   verifySessionToken,
 } from '../src/lib/session.ts';
-import { formatRelativeTime, mapUrgencyToUi } from '../src/types/rush.ts';
+import {
+  formatRelativeTime,
+  mapUrgencyToUi,
+  sortRolesByHierarchy,
+  sortStaffByRoleHierarchy,
+} from '../src/types/rush.ts';
 
 describe('Unit Tests — Clinical & Form Validation', () => {
   it('validates Philippine mobile and landline numbers correctly', () => {
@@ -124,5 +129,38 @@ describe('Unit Tests — UI Domain Formatters', () => {
     const tenMinAgo = new Date(Date.now() - 10 * 60_000).toISOString();
     assert.equal(formatRelativeTime(tenMinAgo), '10 min ago');
     assert.equal(formatRelativeTime('invalid-date'), 'Just now');
+  });
+
+  it('sorts role badges and staff rows strictly by role hierarchy', () => {
+    assert.deepEqual(
+      sortRolesByHierarchy(['Nurse', 'Referral coordinator', 'Unit head: ER']),
+      ['Unit head: ER', 'Referral coordinator', 'Nurse']
+    );
+
+    const sortedStaff = sortStaffByRoleHierarchy([
+      { fullName: 'N. Valdez', assignedRoles: ['Dispatch'], status: 'Suspended' },
+      { fullName: 'K. Perez', assignedRoles: ['Midwife'], status: 'Active' },
+      {
+        fullName: 'R. Gomez',
+        assignedRoles: ['Nurse', 'Referral coordinator', 'Unit head: ER'],
+        status: 'Active',
+      },
+      { fullName: 'T. Flores', assignedRoles: ['Facility admin'], status: 'Active' },
+      {
+        fullName: 'Jhune Garnace',
+        assignedRoles: ['Referral coordinator', 'Clinical staff'],
+        status: 'Suspended',
+      },
+      {
+        fullName: 'Staff',
+        assignedRoles: ['Clinical staff', 'Referral coordinator'],
+        status: 'Active',
+      },
+    ]);
+
+    assert.deepEqual(
+      sortedStaff.map((u) => u.fullName),
+      ['T. Flores', 'R. Gomez', 'Staff', 'Jhune Garnace', 'K. Perez', 'N. Valdez']
+    );
   });
 });

@@ -247,3 +247,58 @@ export function formatClockTime(isoDate: string): string {
   if (Number.isNaN(d.getTime())) return '--:--';
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
+
+export const ROLE_HIERARCHY_ORDER = [
+  'Facility admin',
+  'Unit head',
+  'Referral coordinator',
+  'Physician',
+  'Nurse',
+  'Midwife',
+  'Clinical staff',
+  'Dispatch',
+  'Non-clinical staff',
+] as const;
+
+export function getRoleHierarchyRank(role: string): number {
+  const clean = role.trim();
+  if (clean === 'Facility admin') return 0;
+  if (clean.startsWith('Unit head')) return 1;
+  if (clean === 'Referral coordinator') return 2;
+  if (clean === 'Physician') return 3;
+  if (clean === 'Nurse') return 4;
+  if (clean === 'Midwife') return 5;
+  if (clean === 'Clinical staff') return 6;
+  if (clean === 'Dispatch') return 7;
+  if (clean === 'Non-clinical staff') return 8;
+  return 99;
+}
+
+export function sortRolesByHierarchy(roles: string[]): string[] {
+  return [...roles].sort((a, b) => {
+    const diff = getRoleHierarchyRank(a) - getRoleHierarchyRank(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+}
+
+export function sortStaffByRoleHierarchy<
+  T extends { assignedRoles: string[]; status: string; fullName: string }
+>(staff: T[]): T[] {
+  return [...staff].sort((a, b) => {
+    const aRoles = sortRolesByHierarchy(a.assignedRoles);
+    const bRoles = sortRolesByHierarchy(b.assignedRoles);
+    const maxLen = Math.max(aRoles.length, bRoles.length);
+
+    for (let i = 0; i < maxLen; i += 1) {
+      const rankA = aRoles[i] ? getRoleHierarchyRank(aRoles[i]) : 999;
+      const rankB = bRoles[i] ? getRoleHierarchyRank(bRoles[i]) : 999;
+      if (rankA !== rankB) return rankA - rankB;
+    }
+
+    const statusRank = (s: string) => (s === 'Active' ? 0 : s === 'Pending' ? 1 : 2);
+    const stDiff = statusRank(a.status) - statusRank(b.status);
+    if (stDiff !== 0) return stDiff;
+
+    return a.fullName.localeCompare(b.fullName);
+  });
+}

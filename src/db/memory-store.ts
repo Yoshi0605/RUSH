@@ -1,4 +1,5 @@
 import { hashPassword, signSessionToken, verifyPassword } from '../lib/session.ts';
+import { sortRolesByHierarchy } from '../types/rush.ts';
 import type {
   backReferral,
   bedAvailability,
@@ -1049,7 +1050,7 @@ export const memDb = {
       prcLicense: u.prcLicense,
       accountType: u.accountType,
       role: u.role,
-      assignedRoles: u.assignedRoles,
+      assignedRoles: sortRolesByHierarchy(u.assignedRoles),
       status: u.status,
       email: u.email,
       phone: u.phone,
@@ -1681,14 +1682,15 @@ export const memDb = {
     const target = s.users.find((u) => u.userId === targetUserId);
     if (!target) throw new MemoryHttpError(404, 'User not found');
 
-    const nextSystemRole = payload.assignedRoles.includes('Facility admin')
+    const orderedRoles = sortRolesByHierarchy(payload.assignedRoles);
+    const nextSystemRole = orderedRoles.includes('Facility admin')
       ? 'Administrator'
-      : payload.assignedRoles.some((r) => r.startsWith('Unit head') || r === 'Referral coordinator')
+      : orderedRoles.some((r) => r.startsWith('Unit head') || r === 'Referral coordinator')
       ? 'Moderator'
       : 'User';
 
     const wasSuspended = target.status === 'Suspended';
-    target.assignedRoles = payload.assignedRoles;
+    target.assignedRoles = orderedRoles;
     target.role = nextSystemRole;
     target.status = payload.status;
 
@@ -1699,7 +1701,7 @@ export const memDb = {
       description:
         payload.status === 'Suspended' && !wasSuspended
           ? `${actorName} suspended ${target.fullName}`
-          : `${actorName} updated roles for ${target.fullName} (${payload.assignedRoles.join(', ')})`,
+          : `${actorName} updated roles for ${target.fullName} (${orderedRoles.join(', ')})`,
       createdAt: new Date(),
     });
 
@@ -1715,7 +1717,8 @@ export const memDb = {
     const parts = payload.fullName.trim().split(/\s+/);
     const firstName = (parts[0] || 'Staff').slice(0, 50);
     const lastName = (parts.slice(1).join(' ') || 'Member').slice(0, 50);
-    const systemRole = payload.assignedRoles.includes('Facility admin') ? 'Administrator' : 'User';
+    const orderedInviteRoles = sortRolesByHierarchy(payload.assignedRoles);
+    const systemRole = orderedInviteRoles.includes('Facility admin') ? 'Administrator' : 'User';
 
     const created: UserRow = {
       userId: ++s.seq.user,
@@ -1729,7 +1732,7 @@ export const memDb = {
       prcLicense: null,
       accountType: 'phc',
       role: systemRole,
-      assignedRoles: payload.assignedRoles,
+      assignedRoles: orderedInviteRoles,
       status: 'Pending',
       email: payload.email,
       phone: null,
