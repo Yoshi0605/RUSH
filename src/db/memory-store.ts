@@ -1001,6 +1001,13 @@ export const memDb = {
     return true;
   },
 
+  getReferralFacilityIds(referralId: number): number[] {
+    const s = getStore();
+    const refRow = s.referrals.find((r) => r.referralId === referralId);
+    if (!refRow) return [];
+    return [refRow.originFacilityId, refRow.destinationFacilityId];
+  },
+
   getFullBootstrapState(currentUserId: number) {
     const s = getStore();
     const allFacilities = [...s.facilities].sort((a, b) => a.facilityId - b.facilityId);

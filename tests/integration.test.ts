@@ -2,26 +2,46 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { WebSocket } from 'ws';
 import { createApiApp } from '../src/server/app.ts';
+import { createRealtimeSyncHub } from '../src/server/ws.ts';
 import { resetMemoryStoreForTests } from '../src/db/memory-store.ts';
 import { signSessionToken } from '../src/lib/session.ts';
 import { syncOrFetchUser } from '../src/db/queries.ts';
 
 let server: http.Server;
 let baseUrl = '';
+let wsBaseUrl = '';
+let closeWss: (() => Promise<void>) | null = null;
 
 async function startServer() {
   resetMemoryStoreForTests();
-  const app = createApiApp();
+  let broadcastSync: (reason: string, extra?: Record<string, unknown>) => void = () => {};
+  const app = createApiApp({
+    onBroadcast: (reason, extra) => broadcastSync(reason, extra),
+  });
   server = http.createServer(app);
+  const hub = createRealtimeSyncHub(server);
+  broadcastSync = hub.broadcastSync;
+  closeWss = () =>
+    new Promise<void>((resolve) => {
+      hub.wss.clients.forEach((client) => client.terminate());
+      hub.wss.close(() => resolve());
+    });
+
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
   });
   const addr = server.address() as AddressInfo;
   baseUrl = `http://127.0.0.1:${addr.port}`;
+  wsBaseUrl = `ws://127.0.0.1:${addr.port}/ws`;
 }
 
 async function stopServer() {
+  if (closeWss) {
+    await closeWss();
+    closeWss = null;
+  }
   if (server) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -361,5 +381,88 @@ describe('Integration Tests — API Routes, RBAC & Validation', () => {
       }),
     });
     assert.equal(refRes.status, 201);
+  });
+
+  it('pushes instant message:created deltas over WebSocket only to participating facilities', async () => {
+    // Facility 5 user (origin of RF-0012 -> Facility 2 Medical Center)
+    const senderLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        facilityId: 5,
+        identifier: 'd.santos@rhu-poblacion.gov.ph',
+        password: 'Password123',
+      }),
+    });
+    const { token: senderToken } = await senderLogin.json();
+
+    // Facility 2 receiving user
+    const receiverLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        facilityId: 2,
+        identifier: 'mc_nurse_ws',
+        password: 'Password123',
+      }),
+    });
+    const { token: receiverToken } = await receiverLogin.json();
+
+    // Unrelated Facility 3 user
+    const unrelatedLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        facilityId: 3,
+        identifier: 'district_observer',
+        password: 'Password123',
+      }),
+    });
+    const { token: unrelatedToken } = await unrelatedLogin.json();
+
+    const connectClient = (token: string) =>
+      new Promise<{ ws: WebSocket; frames: Array<Record<string, unknown>> }>((resolve, reject) => {
+        const frames: Array<Record<string, unknown>> = [];
+        const ws = new WebSocket(`${wsBaseUrl}?token=${encodeURIComponent(token)}`);
+        ws.on('message', (data) => {
+          const parsed = JSON.parse(String(data));
+          if (parsed.type === 'ws:connected') {
+            resolve({ ws, frames });
+          } else {
+            frames.push(parsed);
+          }
+        });
+        ws.on('error', reject);
+      });
+
+    const receiver = await connectClient(receiverToken);
+    const unrelated = await connectClient(unrelatedToken);
+
+    try {
+      const msgRes = await fetch(`${baseUrl}/api/referrals/2/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${senderToken}`,
+        },
+        body: JSON.stringify({ messageText: 'Ambulance ETA updated to 5 mins.' }),
+      });
+      assert.equal(msgRes.status, 201);
+
+      await new Promise((r) => setTimeout(r, 80));
+
+      const receivedFrame = receiver.frames.find((f) => f.reason === 'message:created');
+      assert.ok(receivedFrame, 'Receiving facility WebSocket must receive instant message delta');
+      assert.equal(
+        (receivedFrame.message as { messageText: string }).messageText,
+        'Ambulance ETA updated to 5 mins.'
+      );
+
+      const leakedFrame = unrelated.frames.find((f) => f.reason === 'message:created');
+      assert.equal(leakedFrame, undefined, 'Unrelated facility must not receive private chat frame');
+    } finally {
+      receiver.ws.close();
+      unrelated.ws.close();
+    }
   });
 });

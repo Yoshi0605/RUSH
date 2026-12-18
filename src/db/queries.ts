@@ -1649,6 +1649,24 @@ export async function assertReferralAccessInStore(
   );
 }
 
+export async function getReferralFacilityIds(referralId: number): Promise<number[]> {
+  return withStoreFallback(
+    async () => {
+      const [refRow] = await db
+        .select({
+          originFacilityId: referral.originFacilityId,
+          destinationFacilityId: referral.destinationFacilityId,
+        })
+        .from(referral)
+        .where(eq(referral.referralId, referralId))
+        .limit(1);
+      if (!refRow) return [];
+      return [refRow.originFacilityId, refRow.destinationFacilityId];
+    },
+    () => memDb.getReferralFacilityIds(referralId)
+  );
+}
+
 export async function getFullBootstrapState(currentUserId: number) {
   return withStoreFallback(
     async () => {

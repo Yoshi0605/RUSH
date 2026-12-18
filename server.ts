@@ -3,53 +3,23 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { WebSocketServer, WebSocket } from 'ws';
-import { verifyAnyBearerToken } from './src/middleware/auth.ts';
 import { createApiApp } from './src/server/app.ts';
+import { createRealtimeSyncHub } from './src/server/ws.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function startServer() {
-  const authenticatedClients = new Set<WebSocket>();
+  let broadcastSync: (reason: string, extra?: Record<string, unknown>) => void = () => {};
 
-  const broadcastSync = (reason: string, extra: Record<string, unknown> = {}) => {
-    const payload = JSON.stringify({ type: 'state:sync', reason, ...extra, ts: Date.now() });
-    for (const client of authenticatedClients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
-      }
-    }
-  };
-
-  const app = createApiApp({ onBroadcast: broadcastSync });
+  const app = createApiApp({
+    onBroadcast: (reason, extra) => broadcastSync(reason, extra),
+  });
   const server = http.createServer(app);
 
-  // Authenticated WebSocket server on /ws for real-time cross-facility updates
-  const wss = new WebSocketServer({ server, path: '/ws' });
-
-  wss.on('connection', async (ws, req) => {
-    try {
-      const url = new URL(req.url || '/ws', `http://${req.headers.host || 'localhost'}`);
-      const token = url.searchParams.get('token');
-      if (!token) {
-        ws.close(4001, 'Unauthorized');
-        return;
-      }
-      await verifyAnyBearerToken(token);
-      authenticatedClients.add(ws);
-      ws.send(JSON.stringify({ type: 'ws:connected' }));
-
-      ws.on('close', () => {
-        authenticatedClients.delete(ws);
-      });
-      ws.on('error', () => {
-        authenticatedClients.delete(ws);
-      });
-    } catch {
-      ws.close(4001, 'Unauthorized');
-    }
-  });
+  // Authenticated WebSocket server on /ws with heartbeat & scoped instant deltas
+  const hub = createRealtimeSyncHub(server);
+  broadcastSync = hub.broadcastSync;
 
   // Mount Vite dev middleware or serve static build
   if (process.env.NODE_ENV !== 'production') {

@@ -96,7 +96,8 @@ rush/
 │   ├── middleware/
 │   │   └── auth.ts             # Unified Bearer token verification (Firebase ID token + RUSH session)
 │   ├── server/
-│   │   └── app.ts              # Express API routes, RBAC checks, validation & sync triggers
+│   │   ├── app.ts              # Express API routes, RBAC checks, validation & sync triggers
+│   │   └── ws.ts               # WebSocket live-sync hub with heartbeat & scoped delta frames
 │   ├── types/
 │   │   └── rush.ts             # Shared TypeScript interfaces for referrals, facilities & users
 │   ├── App.tsx                 # Root workspace shell, navigation, notifications & WebSocket sync

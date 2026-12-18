@@ -43,6 +43,7 @@ import {
   isFacilityAdminUser,
   type BootstrapPayload,
   type PublicFacilityOption,
+  type ReferralMessageRecord,
 } from './types/rush.ts';
 import { formatNotificationBadge } from './lib/validation.ts';
 
@@ -172,9 +173,65 @@ export default function App() {
   customSessionActiveRef.current = customSessionActive;
 
   const syncInFlightRef = useRef(false);
+  const pendingResyncRef = useRef(false);
+  const syncChannelRef = useRef<BroadcastChannel | null>(null);
+
+  const notifySameBrowserTabs = useCallback((payload: Record<string, unknown>) => {
+    try {
+      syncChannelRef.current?.postMessage(payload);
+    } catch {
+      // BroadcastChannel unsupported or closed
+    }
+  }, []);
+
+  const appendMessageToAppData = useCallback(
+    (referralId: number, incomingMsg: ReferralMessageRecord, replaceTempId?: number) => {
+      setAppData((prev) => {
+        if (!prev) return prev;
+        let changed = false;
+        const nextReferrals = prev.referrals.map((ref) => {
+          if (ref.referralId !== referralId) return ref;
+          const withoutTemp =
+            replaceTempId !== undefined
+              ? ref.messages.filter((m) => m.messageId !== replaceTempId)
+              : ref.messages;
+          const alreadyExists = withoutTemp.some((m) => m.messageId === incomingMsg.messageId);
+          if (alreadyExists && withoutTemp.length === ref.messages.length) {
+            return ref;
+          }
+          changed = true;
+          return {
+            ...ref,
+            messages: alreadyExists ? withoutTemp : [...withoutTemp, incomingMsg],
+          };
+        });
+        return changed ? { ...prev, referrals: nextReferrals } : prev;
+      });
+    },
+    []
+  );
+
+  const removeTempMessageFromAppData = useCallback((referralId: number, tempId: number) => {
+    setAppData((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        referrals: prev.referrals.map((ref) =>
+          ref.referralId === referralId
+            ? { ...ref, messages: ref.messages.filter((m) => m.messageId !== tempId) }
+            : ref
+        ),
+      };
+    });
+  }, []);
 
   const loadBootstrap = useCallback(async (facilityIdOverride?: string, silent = false) => {
-    if (syncInFlightRef.current && silent) return;
+    if (syncInFlightRef.current) {
+      if (silent) {
+        pendingResyncRef.current = true;
+        return;
+      }
+    }
     syncInFlightRef.current = true;
     if (!silent) {
       setDataLoading(true);
@@ -196,6 +253,10 @@ export default function App() {
       }
     } finally {
       syncInFlightRef.current = false;
+      if (pendingResyncRef.current) {
+        pendingResyncRef.current = false;
+        void loadBootstrap(undefined, true);
+      }
       if (!silent) {
         setDataLoading(false);
       }
@@ -218,12 +279,16 @@ export default function App() {
     return unsub;
   }, [loadBootstrap]);
 
-  // Cross-device real-time sync: WebSocket (Express) + visibility/focus/online refresh + 10s serverless polling fallback
+  // Cross-device & multi-tab real-time sync:
+  // 1) WebSocket (/ws) instant delta push + heartbeat keep-alive
+  // 2) BroadcastChannel instant (<1ms) same-browser multi-tab sync
+  // 3) Fast 2s visible-tab polling fallback whenever WS is disconnected (e.g. serverless Netlify)
   useEffect(() => {
     if (!isAuthenticated) return;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
     let disposed = false;
     let attempts = 0;
 
@@ -233,15 +298,19 @@ export default function App() {
       }
     };
 
-    const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible') {
+    const channel =
+      typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('rush_live_sync') : null;
+    syncChannelRef.current = channel;
+    if (channel) {
+      channel.onmessage = (event) => {
+        const msg = event.data;
+        if (!msg || msg.type !== 'state:sync') return;
+        if (msg.reason === 'message:created' && msg.referralId && msg.message) {
+          appendMessageToAppData(Number(msg.referralId), msg.message as ReferralMessageRecord);
+        }
         silentSync();
-      }
-    };
-
-    window.addEventListener('focus', handleVisibilityOrFocus);
-    window.addEventListener('online', silentSync);
-    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+      };
+    }
 
     const startPollingFallback = () => {
       if (pollTimer || disposed) return;
@@ -249,10 +318,21 @@ export default function App() {
         if (document.visibilityState === 'visible') {
           silentSync();
         }
-      }, 10000);
+      }, 2000);
+    };
+
+    const stopPollingFallback = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
     };
 
     const connectWs = async () => {
+      if (disposed) return;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
       try {
         const token = await getAuthToken();
         if (disposed) return;
@@ -261,10 +341,13 @@ export default function App() {
 
         ws.onopen = () => {
           attempts = 0;
-          if (pollTimer) {
-            clearInterval(pollTimer);
-            pollTimer = null;
-          }
+          stopPollingFallback();
+          if (pingTimer) clearInterval(pingTimer);
+          pingTimer = setInterval(() => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'ping' }));
+            }
+          }, 20_000);
           silentSync();
         };
 
@@ -272,6 +355,12 @@ export default function App() {
           try {
             const msg = JSON.parse(event.data);
             if (msg.type === 'state:sync') {
+              if (msg.reason === 'message:created' && msg.referralId && msg.message) {
+                appendMessageToAppData(
+                  Number(msg.referralId),
+                  msg.message as ReferralMessageRecord
+                );
+              }
               silentSync();
             }
           } catch {
@@ -280,33 +369,72 @@ export default function App() {
         };
 
         ws.onclose = () => {
-          if (disposed) return;
-          attempts += 1;
-          if (attempts >= 2) {
-            // Stateless serverless environments (e.g. Netlify Functions) do not keep /ws open; use clean polling
-            startPollingFallback();
-            return;
+          if (pingTimer) {
+            clearInterval(pingTimer);
+            pingTimer = null;
           }
-          const delay = Math.min(10000, 1500 * Math.pow(1.5, attempts));
+          if (disposed) return;
+          startPollingFallback();
+          attempts += 1;
+          const delay = Math.min(15_000, 1200 * Math.pow(1.5, Math.min(attempts, 6)));
           reconnectTimer = setTimeout(connectWs, delay);
         };
       } catch {
         startPollingFallback();
+        if (!disposed) {
+          attempts += 1;
+          const delay = Math.min(15_000, 2000 * Math.pow(1.5, Math.min(attempts, 5)));
+          reconnectTimer = setTimeout(connectWs, delay);
+        }
       }
     };
 
-    connectWs();
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        silentSync();
+        if (!ws || ws.readyState === WebSocket.CLOSED) {
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+          }
+          void connectWs();
+        }
+      }
+    };
+
+    const handleOnline = () => {
+      silentSync();
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        attempts = 0;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        void connectWs();
+      }
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    void connectWs();
 
     return () => {
       disposed = true;
       window.removeEventListener('focus', handleVisibilityOrFocus);
-      window.removeEventListener('online', silentSync);
+      window.removeEventListener('online', handleOnline);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (pollTimer) clearInterval(pollTimer);
+      if (pingTimer) clearInterval(pingTimer);
+      stopPollingFallback();
       if (ws) ws.close();
+      if (channel) {
+        channel.close();
+        syncChannelRef.current = null;
+      }
     };
-  }, [isAuthenticated, loadBootstrap]);
+  }, [appendMessageToAppData, isAuthenticated, loadBootstrap]);
 
   const handleCredentialLogin = async (payload: {
     facilityId: number;
@@ -480,7 +608,8 @@ export default function App() {
       throw new Error(msg);
     }
     const json = await res.json();
-    await loadBootstrap();
+    await loadBootstrap(undefined, true);
+    notifySameBrowserTabs({ type: 'state:sync', reason: 'local:mutation' });
     if (successMsg) triggerToast(successMsg);
     return json;
   };
@@ -1024,9 +1153,45 @@ export default function App() {
                 );
               }}
               onSendMessage={async (referralId, messageText) => {
-                await mutateApi(`/api/referrals/${referralId}/messages`, 'POST', {
+                const tempId = -Date.now();
+                appendMessageToAppData(referralId, {
+                  messageId: tempId,
+                  referralId,
+                  senderFacilityId: currentUser.facilityId,
+                  senderUserId: currentUser.userId,
+                  senderName: currentUser.fullName,
                   messageText,
+                  createdAt: new Date().toISOString(),
                 });
+
+                try {
+                  const res = await authFetch(`/api/referrals/${referralId}/messages`, {
+                    method: 'POST',
+                    body: JSON.stringify({ messageText }),
+                  });
+                  if (!res.ok) {
+                    const errBody = await res.json().catch(() => ({}));
+                    throw new Error(errBody.error || 'Failed to send message');
+                  }
+                  const json = await res.json();
+                  if (json?.message) {
+                    appendMessageToAppData(
+                      referralId,
+                      json.message as ReferralMessageRecord,
+                      tempId
+                    );
+                    notifySameBrowserTabs({
+                      type: 'state:sync',
+                      reason: 'message:created',
+                      referralId,
+                      message: json.message,
+                    });
+                  }
+                  void loadBootstrap(undefined, true);
+                } catch (err) {
+                  removeTempMessageFromAppData(referralId, tempId);
+                  triggerToast(err instanceof Error ? err.message : 'Failed to send message');
+                }
               }}
               onCancelReferral={async (referralId) => {
                 await mutateApi(

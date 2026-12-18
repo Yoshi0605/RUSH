@@ -7,6 +7,7 @@ import {
   createReferralRecord,
   getFullBootstrapState,
   getPublicFacilities,
+  getReferralFacilityIds,
   handleStaffApproval,
   HttpError,
   inviteStaffMember,
@@ -719,15 +720,22 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return;
       }
 
-      const msg = await postReferralMessage(
-        referralId,
-        user.facilityId,
-        user.userId,
-        user.fullName,
-        text
-      );
+      const [msg, allowedFacilityIds] = await Promise.all([
+        postReferralMessage(
+          referralId,
+          user.facilityId,
+          user.userId,
+          user.fullName,
+          text
+        ),
+        getReferralFacilityIds(referralId),
+      ]);
 
-      broadcastSync('message:created', { referralId });
+      broadcastSync('message:created', {
+        referralId,
+        message: msg,
+        allowedFacilityIds,
+      });
       res.status(201).json({ message: msg });
     } catch (error) {
       handleApiError(res, 'Post message error', error, 'Failed to send message');

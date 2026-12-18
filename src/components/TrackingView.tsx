@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Ambulance,
   Check,
@@ -57,6 +57,7 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
   const [sendingMsg, setSendingMsg] = useState(false);
   const [callModalOpen, setCallModalOpen] = useState(false);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const messagesScrollRef = useRef<HTMLDivElement>(null);
 
   const sentReferrals = referrals.filter(
     (r) => r.currentStatus !== 'Draft' && r.originFacilityId === currentUser.facilityId
@@ -89,17 +90,22 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
     }
   }, [selectedReferralId, tracked?.referralId]);
 
-  const handleChatSubmit = async (e: React.FormEvent) => {
+  useEffect(() => {
+    const el = messagesScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [tracked?.referralId, tracked?.messages.length]);
+
+  const handleChatSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!tracked || !chatInput.trim()) return;
     const text = chatInput.trim();
     setChatInput('');
     setSendingMsg(true);
-    try {
-      await onSendMessage(tracked.referralId, text);
-    } finally {
+    void onSendMessage(tracked.referralId, text).finally(() => {
       setSendingMsg(false);
-    }
+    });
   };
 
   const destFacility = facilities.find(
@@ -531,7 +537,10 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
                     No messages yet. Start coordinating arrival details below.
                   </div>
                 ) : (
-                  <div className="space-y-3.5 max-h-[420px] overflow-y-auto pr-1">
+                  <div
+                    ref={messagesScrollRef}
+                    className="space-y-3.5 max-h-[420px] overflow-y-auto pr-1"
+                  >
                     {tracked.messages.map((msg) => {
                       const isMe =
                         msg.senderFacilityId === currentUser.facilityId ||
@@ -571,14 +580,13 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
                       type="text"
                       maxLength={FIELD_LIMITS.chatMessageMax}
                       value={chatInput}
-                      disabled={sendingMsg}
                       onChange={(e) => setChatInput(e.target.value)}
                       placeholder="Type a message"
                       className="w-full border border-slate-200 rounded-full pl-4 pr-11 py-2.5 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#1C75B4]"
                     />
                     <button
                       type="submit"
-                      disabled={sendingMsg || !chatInput.trim()}
+                      disabled={!chatInput.trim()}
                       className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-[#1C75B4] hover:bg-blue-50 disabled:opacity-40 rounded-full transition cursor-pointer"
                       aria-label="Send message"
                     >
