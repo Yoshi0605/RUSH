@@ -40,17 +40,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     (r) => r.destinationFacilityId === currentUser.facilityId && r.currentStatus !== 'Draft'
   );
 
-  // If the current facility has 0 sent/incoming, allow seeing network activity cleanly via fallback label while keeping live counts accurate
-  const displayedList = (dashDirection === 'sent' ? (sentReferrals.length > 0 ? sentReferrals : referrals) : (incomingReferrals.length > 0 ? incomingReferrals : referrals))
+  const activeDirectionList =
+    dashDirection === 'sent'
+      ? sentReferrals.length > 0
+        ? sentReferrals
+        : referrals
+      : incomingReferrals.length > 0
+      ? incomingReferrals
+      : referrals;
+
+  // When searching, search across all non-draft referrals so patients/IDs in either Sent or Incoming are always found
+  const searchPool = dashSearch.trim()
+    ? referrals.filter((r) => r.currentStatus !== 'Draft')
+    : activeDirectionList;
+
+  const displayedList = searchPool
     .filter((r) => {
       if (!dashSearch.trim()) return true;
-      const q = dashSearch.toLowerCase();
+      const q = dashSearch.trim().toLowerCase();
+      const firstLast = r.patient
+        ? `${r.patient.firstName} ${r.patient.lastName}`.toLowerCase()
+        : '';
       return (
         r.patientName.toLowerCase().includes(q) ||
         r.patientFullName.toLowerCase().includes(q) ||
-        r.referralCode.toLowerCase().includes(q) ||
-        r.destinationFacilityName.toLowerCase().includes(q) ||
-        r.originFacilityName.toLowerCase().includes(q)
+        firstLast.includes(q) ||
+        r.referralCode.toLowerCase().includes(q)
       );
     })
     .slice(0, 6);
